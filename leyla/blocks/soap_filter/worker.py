@@ -1,33 +1,70 @@
-"""Worker script for incremental DScribe SOAP kernel novelty filtering."""
+"""Worker script for optimized DScribe SOAP kernel novelty filtering and FPS."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import time
 from typing import Any
 
 import numpy as np
 
+from leyla.blocks.soap_filter.selection import (
+    normalize_soap_vectors,
+    resolve_n_jobs,
+    select_fps,
+    select_threshold,
+    write_soap_summary,
+)
 from leyla.core.config import load_config
 
 
-def set_box_size(structures, box_size) -> None:
-    """Set the periodic box size for all structures."""
+def set_box_size(structures, box_size: Any) -> str:
+    """Set periodic cell on structures or validate per-frame cell when box_size='from_file'."""
+    use_from_file = box_size is None or (
+        isinstance(box_size, str) and box_size.strip().lower() == "from_file"
+    )
+    if use_from_file:
+        for idx, structure in enumerate(structures):
+            volume = abs(float(structure.get_volume()))
+            if volume <= 1e-12:
+                raise ValueError(
+                    f"Structure at index {idx} has missing or zero-volume cell "
+                    "while box_size='from_file'."
+                )
+            structure.set_pbc(True)
+        return "from_file"
+
     for structure in structures:
         structure.set_cell(box_size)
         structure.set_pbc(True)
+    return "fixed_3x3"
 
 
-def soap_matrix(soap_obj, configurations, centers_list):
-    """Compute SOAP descriptor matrix, ensuring 2D output shape."""
+def soap_matrix(
+    soap_obj,
+    configurations,
+    centers_list,
+    n_jobs: int = 1,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """Compute SOAP descriptor matrix in parallel chunks, ensuring 2D float64 output."""
     if not isinstance(configurations, list):
         configurations = [configurations]
+    if len(configurations) == 0:
+        return np.empty((0, 0), dtype=np.float64)
 
-    soap_vec = soap_obj.create(configurations, centers_list)
-    if soap_vec.ndim == 1:
-        return soap_vec.reshape(1, -1)
+    chunks: list[np.ndarray] = []
+    for start in range(0, len(configurations), chunk_size):
+        cfg_slice = configurations[start : start + chunk_size]
+        ctr_slice = centers_list[start : start + chunk_size]
+        soap_vec = soap_obj.create(cfg_slice, ctr_slice, n_jobs=n_jobs)
+        arr = np.asarray(soap_vec, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        chunks.append(arr)
 
-    return soap_vec
+    return np.vstack(chunks) if len(chunks) > 1 else chunks[0]
 
 
 def save_selected_structures(filename: str, structures) -> None:
@@ -40,24 +77,37 @@ def save_selected_structures(filename: str, structures) -> None:
         write(filename, structures)
 
 
+def _ensure_list(atoms_or_list) -> list:
+    return atoms_or_list if isinstance(atoms_or_list, list) else [atoms_or_list]
+
+
 def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
-    """Filter novel structures via normalized SOAP dot-product kernel raised to `zeta`."""
-    from ase.io import read
+    """Filter novel structures via batch DScribe SOAP descriptors ('threshold' or 'fps')."""
+    from ase.io import read, write
     from dscribe.descriptors import SOAP
+
+    t_start = time.perf_counter()
 
     training_data_file = cfg_step["training_data_file"]
     new_data_file = cfg_step["new_data_file"]
     output_file = cfg_step["output_file"]
     progress_file = cfg_step["progress_file"]
+    summary_file = cfg_step.get("summary_file", "soap_summary.txt")
 
     training_index = cfg_step.get("training_index", "0:1")
     new_data_index = cfg_step.get("new_data_index", "::2")
 
-    zeta = cfg_step["zeta"]
-    threshold = cfg_step["threshold"]
+    selection_mode = str(cfg_step.get("selection_mode", "threshold")).strip().lower()
+    target_n_structures = cfg_step.get("target_n_structures")
+    respect_threshold = bool(cfg_step.get("respect_threshold", True))
+    n_jobs = resolve_n_jobs(cfg_step.get("n_jobs", "auto"))
+    verbose_kernels = bool(cfg_step.get("verbose_kernels", False))
 
-    box_size = cfg_step["box_size"]
+    zeta = cfg_step["zeta"]
+    threshold = float(cfg_step["threshold"])
+    box_size = cfg_step.get("box_size")
     centers = cfg_step["centers"]
+    cold_start = training_data_file == new_data_file
 
     soap = SOAP(
         species=cfg_step["species"],
@@ -69,50 +119,162 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
         sparse=cfg_step["sparse"],
     )
 
-    training_structures = read(training_data_file, format="extxyz", index=training_index)
-    new_structures = read(new_data_file, format="extxyz", index=new_data_index)
+    new_structures = _ensure_list(read(new_data_file, format="extxyz", index=new_data_index))
+    box_mode = set_box_size(new_structures, box_size)
 
-    set_box_size(training_structures, box_size)
-    set_box_size(new_structures, box_size)
-
-    if os.path.exists(progress_file):
-        with open(progress_file, "r", encoding="utf-8") as handle:
-            last_processed = int(handle.read().strip())
-        print(f"Resuming from structure {last_processed + 1}")
+    if selection_mode == "fps" and cold_start:
+        training_structures: list = []
     else:
-        last_processed = -1
+        training_structures = _ensure_list(
+            read(training_data_file, format="extxyz", index=training_index)
+        )
+        set_box_size(training_structures, box_size)
 
-    train_soap = soap_matrix(soap, training_structures, [centers] * len(training_structures))
-    train_norms = np.linalg.norm(train_soap, axis=1).reshape(-1, 1)
-    train_soap_norm = train_soap / train_norms
-
-    for idx, structure in enumerate(new_structures):
-        if idx <= last_processed:
-            continue
-
-        v_new = soap_matrix(soap, [structure], [centers])[0]
-        v_new_norm = v_new / np.linalg.norm(v_new)
-
-        kernel_vector = np.power(np.dot(train_soap_norm, v_new_norm), zeta)
-        max_kernel_value = np.max(kernel_vector)
-
-        print(f"Kernel values for new structure {idx + 1}:")
-        for j, value in enumerate(kernel_vector):
-            print(f"  Kernel with training structure {j + 1}: {value:.4f}")
-
-        if max_kernel_value < threshold:
-            print(f"Structure {idx + 1} selected (max kernel value: {max_kernel_value:.4f})\n")
-            save_selected_structures(output_file, [structure])
-
-            training_structures.append(structure)
-            train_soap_norm = np.vstack([train_soap_norm, v_new_norm])
+    if selection_mode == "threshold":
+        if os.path.exists(progress_file):
+            with open(progress_file, "r", encoding="utf-8") as handle:
+                last_processed = int(handle.read().strip())
+            start_idx = last_processed + 1
+            print(f"Resuming from structure {start_idx}")
         else:
-            print(f"Structure {idx + 1} not selected (max kernel value: {max_kernel_value:.4f})\n")
+            last_processed = -1
+            start_idx = 0
 
-        with open(progress_file, "w", encoding="utf-8") as handle:
-            handle.write(str(idx))
+        initial_selected_norm = None
+        if start_idx > 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            prev_selected = _ensure_list(read(output_file, format="extxyz", index=":"))
+            set_box_size(prev_selected, box_size)
+            prev_soap = soap_matrix(
+                soap, prev_selected, [centers] * len(prev_selected), n_jobs=n_jobs
+            )
+            initial_selected_norm = normalize_soap_vectors(prev_soap)
+            print(
+                f"Restored {len(prev_selected)} previously selected structure(s) "
+                "into reference pool for resume."
+            )
 
-    print("All structures processed.")
+        remaining_structures = new_structures[start_idx:]
+        if not remaining_structures:
+            print("All structures were already processed in previous run.")
+            write_soap_summary(
+                summary_file,
+                {
+                    "selection_mode": "threshold",
+                    "cold_start": cold_start,
+                    "n_jobs": n_jobs,
+                    "box_size_mode": box_mode,
+                    "threshold": threshold,
+                    "zeta": zeta,
+                    "initial_train_count": len(training_structures),
+                    "resumed_pool_count": len(initial_selected_norm) if initial_selected_norm is not None else 0,
+                    "evaluated": 0,
+                    "selected_count": 0,
+                    "selected_max_kernels": [],
+                    "elapsed_seconds": time.perf_counter() - t_start,
+                },
+            )
+            return
+
+        train_soap = soap_matrix(
+            soap, training_structures, [centers] * len(training_structures), n_jobs=n_jobs
+        )
+        train_soap_norm = normalize_soap_vectors(train_soap)
+
+        cand_soap = soap_matrix(
+            soap, remaining_structures, [centers] * len(remaining_structures), n_jobs=n_jobs
+        )
+        cand_soap_norm = normalize_soap_vectors(cand_soap)
+
+        def _on_step(idx: int, is_selected: bool, _max_k: float) -> None:
+            if is_selected:
+                save_selected_structures(output_file, [new_structures[idx]])
+            with open(progress_file, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(str(idx))
+
+        result = select_threshold(
+            train_norm=train_soap_norm,
+            candidate_norm=cand_soap_norm,
+            zeta=zeta,
+            threshold=threshold,
+            start_idx=start_idx,
+            total_candidates=len(new_structures),
+            initial_selected_norm=initial_selected_norm,
+            verbose_kernels=verbose_kernels,
+            on_step=_on_step,
+        )
+
+        write_soap_summary(
+            summary_file,
+            {
+                "selection_mode": "threshold",
+                "cold_start": cold_start,
+                "n_jobs": n_jobs,
+                "box_size_mode": box_mode,
+                "threshold": threshold,
+                "zeta": zeta,
+                "initial_train_count": len(training_structures),
+                "resumed_pool_count": result["resumed_pool_count"],
+                "evaluated": result["evaluated"],
+                "selected_count": len(result["selected_indices"]),
+                "selected_max_kernels": result["selected_max_kernels"],
+                "elapsed_seconds": time.perf_counter() - t_start,
+            },
+        )
+        print("All structures processed.")
+        return
+
+    if selection_mode == "fps":
+        cand_soap = soap_matrix(
+            soap, new_structures, [centers] * len(new_structures), n_jobs=n_jobs
+        )
+        cand_soap_norm = normalize_soap_vectors(cand_soap)
+
+        if cold_start:
+            train_soap_norm: np.ndarray | None = None
+        else:
+            train_soap = soap_matrix(
+                soap, training_structures, [centers] * len(training_structures), n_jobs=n_jobs
+            )
+            train_soap_norm = normalize_soap_vectors(train_soap)
+
+        fps_res = select_fps(
+            train_norm=train_soap_norm,
+            candidate_norm=cand_soap_norm,
+            zeta=zeta,
+            target_n_structures=int(target_n_structures),
+            threshold=threshold,
+            respect_threshold=respect_threshold,
+            cold_start=cold_start,
+        )
+
+        selected_structs = [new_structures[i] for i in fps_res["selected_indices"]]
+        if selected_structs:
+            write(output_file, selected_structs)
+
+        write_soap_summary(
+            summary_file,
+            {
+                "selection_mode": "fps",
+                "cold_start": cold_start,
+                "n_jobs": n_jobs,
+                "box_size_mode": box_mode,
+                "threshold": threshold,
+                "zeta": zeta,
+                "initial_train_count": 0 if cold_start else len(training_structures),
+                "resumed_pool_count": 0,
+                "evaluated": fps_res["evaluated"],
+                "selected_count": len(fps_res["selected_indices"]),
+                "selected_max_kernels": fps_res["selected_max_kernels"],
+                "target_n_structures": target_n_structures,
+                "respect_threshold": respect_threshold,
+                "stopped_early": fps_res["stopped_early"],
+                "elapsed_seconds": time.perf_counter() - t_start,
+            },
+        )
+        print("All structures processed.")
+        return
+
+    raise ValueError(f"Unsupported selection_mode: {selection_mode!r}")
 
 
 def main(argv: list[str] | None = None) -> None:

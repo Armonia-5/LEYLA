@@ -136,6 +136,16 @@ DEFAULT_OUTLIER_FILTER_CONFIG: dict[str, Any] = {
 }
 
 
+DEFAULT_SOAP_FILTER_DEFAULTS: dict[str, Any] = {
+    "summary_file": "soap_summary.txt",
+    "selection_mode": "threshold",
+    "target_n_structures": None,
+    "respect_threshold": True,
+    "n_jobs": "auto",
+    "verbose_kernels": False,
+}
+
+
 def _default_cluster_config() -> dict[str, Any]:
     return {
         "env_activate": "auto",
@@ -195,6 +205,11 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
             if "profile" not in block_slurm:
                 for sk, sv in default_slurm.items():
                     block_slurm.setdefault(sk, copy.deepcopy(sv))
+
+    # Ensure soap_filter Spec 2 defaults are populated while preserving V1 parity
+    if "soap_filter" in blocks and isinstance(blocks["soap_filter"], dict):
+        for sk, sv in DEFAULT_SOAP_FILTER_DEFAULTS.items():
+            blocks["soap_filter"].setdefault(sk, copy.deepcopy(sv))
 
     # Ensure cp2k_to_ase outlier_filter defaults are populated (disabled by default for V1 parity)
     if "cp2k_to_ase" in blocks and isinstance(blocks["cp2k_to_ase"], dict):
@@ -260,6 +275,56 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 f"blocks.{block_name}.slurm.profile='{profile_name}' does not exist in cluster.profiles "
                 f"(available: {', '.join(sorted(profiles))})."
             )
+
+    soap_cfg = blocks.get("soap_filter")
+    if soap_cfg:
+        sel_mode = str(soap_cfg.get("selection_mode", "threshold")).strip().lower()
+        if sel_mode not in ("threshold", "fps"):
+            raise ConfigError(
+                f"blocks.soap_filter.selection_mode='{sel_mode}' is invalid "
+                "(expected 'threshold' or 'fps')."
+            )
+        target_n = soap_cfg.get("target_n_structures")
+        if sel_mode == "fps":
+            if (
+                isinstance(target_n, bool)
+                or not isinstance(target_n, int)
+                or target_n < 1
+            ):
+                raise ConfigError(
+                    f"blocks.soap_filter.target_n_structures={target_n!r} must be an integer >= 1 "
+                    "when selection_mode='fps'."
+                )
+        n_jobs_val = soap_cfg.get("n_jobs", "auto")
+        if n_jobs_val is not None and str(n_jobs_val).strip().lower() != "auto":
+            if (
+                isinstance(n_jobs_val, bool)
+                or not isinstance(n_jobs_val, int)
+                or (n_jobs_val < 1 and n_jobs_val != -1)
+            ):
+                raise ConfigError(
+                    f"blocks.soap_filter.n_jobs={n_jobs_val!r} must be 'auto', -1, or an integer >= 1."
+                )
+        if "box_size" in soap_cfg:
+            bs = soap_cfg["box_size"]
+            if bs is not None and str(bs).strip().lower() != "from_file":
+                valid_3x3 = (
+                    isinstance(bs, (list, tuple))
+                    and len(bs) == 3
+                    and all(
+                        isinstance(row, (list, tuple))
+                        and len(row) == 3
+                        and all(
+                            not isinstance(v, bool) and isinstance(v, (int, float))
+                            for v in row
+                        )
+                        for row in bs
+                    )
+                )
+                if not valid_3x3:
+                    raise ConfigError(
+                        f"blocks.soap_filter.box_size={bs!r} must be 'from_file', null, or a 3x3 numeric matrix."
+                    )
 
     cp2k_to_ase_cfg = blocks.get("cp2k_to_ase")
     if cp2k_to_ase_cfg and "outlier_filter" in cp2k_to_ase_cfg:

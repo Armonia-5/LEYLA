@@ -101,10 +101,20 @@ blocks:
     new_data_file: "traj-above-thresh.xyz"
     output_file: "selected_with_soap_final.extxyz"
     progress_file: "soap_progress.txt"
+    summary_file: "soap_summary.txt"
 
     # Structure Selection (ASE Index)
     training_index: ":"
     new_data_index: "::1"
+
+    # Selection Mode & Performance
+    # "threshold": V1 sequential kernel < threshold (100% behavioral & mathematical parity)
+    # "fps": Farthest Point Sampling selecting up to target_n_structures diverse frames
+    selection_mode: "threshold"
+    target_n_structures: null         # Used in "fps": target/max number K of structures to select (int >= 1)
+    respect_threshold: true           # In "fps": true = stop early if remaining candidates have max_kernel >= threshold; false = force K structures
+    n_jobs: "auto"                    # "auto" reads SLURM_CPUS_PER_TASK (fallback 1), or explicit int >= 1 / -1
+    verbose_kernels: false            # Set true only for per-pair kernel debug logging
 
     # SOAP / Kernel Algorithm Parameters
     zeta: 1
@@ -119,6 +129,7 @@ blocks:
     sparse: false
 
     # Geometry and Atomic Centers
+    # Fixed 3x3 cell matrix (V1 default) OR "from_file" to preserve per-frame Lattice (NPT / multi-structure)
     box_size:
       - [13.720, 0.000, 0.000]
       - [-6.860, 11.882, 0.000]

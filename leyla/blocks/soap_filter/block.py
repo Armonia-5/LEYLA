@@ -82,11 +82,19 @@ class SoapFilterBlock(BaseBlock):
         script_path = work_dir / script_name
         if not self.stage_custom_job_script_if_configured(ctx, slurm_cfg, script_path):
             python_bin = slurm_cfg["python_bin"]
+            n_jobs_cfg = blk_cfg.get("n_jobs", "auto")
+            cpus_per_task = int(slurm_cfg.get("cpus_per_task") or 1)
+            use_omp_one = (
+                (str(n_jobs_cfg).strip().lower() == "auto" and cpus_per_task > 1)
+                or n_jobs_cfg == -1
+                or (isinstance(n_jobs_cfg, int) and not isinstance(n_jobs_cfg, bool) and n_jobs_cfg > 1)
+            )
+            omp_threads = "1" if use_omp_one else "$SLURM_CPUS_PER_TASK"
             body = f"{python_bin} -m leyla.blocks.soap_filter.worker --config leyla_config.yaml"
             script_content = render_slurm_script(
                 slurm_cfg,
                 body,
-                extra_env={"OMP_NUM_THREADS": "$SLURM_CPUS_PER_TASK"},
+                extra_env={"OMP_NUM_THREADS": omp_threads},
             )
             write_slurm_script(script_path, script_content)
 
