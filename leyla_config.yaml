@@ -78,9 +78,14 @@ blocks:
     threshold: 0.03         # (min uncertainty)
     threshold_max: 0.25     # (max uncertainty) Beyond this it is discarded
     stride: 1
+    enable_cueq: true                   # true accelerates GPU inference via cuEquivariance (set false if cuequivariance is not installed)
+    default_dtype: "float64"            # "float64" (recommended for strict accuracy) or "float32"
     plotfile: "uncertainty_histogram.png"
+    cdf_plotfile: "uncertainty_cdf.png" # Separate cumulative distribution curve (CDF) plot
     out_data: "file_for_plot.dat"
     out_raw: "file_for_plot_raw.dat"
+    out_cdf: "uncertainty_cdf.dat"      # Separate gnuplot-ready CDF data (3 columns: sigma, fraction, percent)
+    summary_file: "mace_uncertainty_summary.txt"
     slurm:
       profile: "gpu_boost"
       nodes: 4

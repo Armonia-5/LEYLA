@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import argparse
 import glob
+import inspect
 import os
 import re
 import shutil
-import sys
 from copy import copy
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
+from leyla.blocks.mace_uncertainty.analysis import (
+    compute_stride_chunks,
+    write_uncertainty_outputs,
+)
 from leyla.core.config import load_config
+from leyla.core.utils import count_xyz_frames, log
 
 
 def _concat_files(src_files: Sequence[str | Path], dst_file: str | Path) -> None:
@@ -25,14 +30,95 @@ def _concat_files(src_files: Sequence[str | Path], dst_file: str | Path) -> None
                 shutil.copyfileobj(infile, outfile)
 
 
-def process_chunk(device_str: str, start_idx: int, end_idx: int, args: argparse.Namespace, tag: int | str):
-    """Evaluate MACE committee force uncertainty on a trajectory slice."""
-    from ase.io import read, write
-    from mace.calculators import MACECalculator
+def _supports_kwarg(callable_obj: Any, name: str) -> bool:
+    """Return True if callable_obj (class or function) accepts keyword `name` or **kwargs."""
+    try:
+        target = callable_obj.__init__ if inspect.isclass(callable_obj) else callable_obj
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def create_mace_calculator(
+    calc_cls: Any,
+    model_paths: Sequence[str] | str,
+    device: str,
+    model_type: str = "MACE",
+    default_dtype: str = "float64",
+    enable_cueq: bool = False,
+) -> Any:
+    """Instantiate MACECalculator safely with default_dtype and optional enable_cueq fallback."""
+    kwargs: dict[str, Any] = {
+        "model_paths": model_paths,
+        "device": device,
+        "model_type": model_type,
+    }
+    if _supports_kwarg(calc_cls, "default_dtype"):
+        kwargs["default_dtype"] = default_dtype
+
+    cueq_added = False
+    if enable_cueq:
+        if _supports_kwarg(calc_cls, "enable_cueq"):
+            kwargs["enable_cueq"] = True
+            cueq_added = True
+        else:
+            log(
+                "Installed MACECalculator does not accept 'enable_cueq'; continuing without cuEquivariance.",
+                "WARNING",
+            )
+
+    try:
+        return calc_cls(**kwargs)
+    except TypeError as exc:
+        if cueq_added:
+            log(
+                f"MACECalculator rejected enable_cueq=True ({exc}); falling back without cuEquivariance.",
+                "WARNING",
+            )
+            kwargs.pop("enable_cueq", None)
+            return calc_cls(**kwargs)
+        raise
+
+
+def process_chunk(
+    device_str: str,
+    raw_start: int,
+    raw_stop: int,
+    args: argparse.Namespace,
+    tag: int | str,
+    read_fn: Any = None,
+    write_fn: Any = None,
+    calc_cls: Any = None,
+):
+    """Evaluate MACE committee force uncertainty on raw slice [raw_start:raw_stop:stride]."""
+    if read_fn is None or write_fn is None:
+        from ase.io import read as ase_read, write as ase_write
+
+        read_fn = read_fn or ase_read
+        write_fn = write_fn or ase_write
+    if calc_cls is None:
+        from mace.calculators import MACECalculator
+
+        calc_cls = MACECalculator
+
     from tqdm import tqdm
 
-    traj_chunk = read(args.file, index=f"{start_idx}:{end_idx}:{args.stride}")
-    calc = MACECalculator(model_paths=args.model, device=device_str, model_type=args.type)
+    loaded = read_fn(args.file, index=f"{raw_start}:{raw_stop}:{args.stride}")
+    traj_chunk = loaded if isinstance(loaded, list) else [loaded]
+
+    calc = create_mace_calculator(
+        calc_cls=calc_cls,
+        model_paths=args.model,
+        device=device_str,
+        model_type=args.type,
+        default_dtype=getattr(args, "default_dtype", "float64"),
+        enable_cueq=bool(getattr(args, "enable_cueq", False)),
+    )
 
     uncertainties: list[float] = []
     traj_above_thresh = []
@@ -44,7 +130,8 @@ def process_chunk(device_str: str, start_idx: int, end_idx: int, args: argparse.
     show_pbar = str(tag) == "0"
     iterator = tqdm(traj_chunk, desc=f"GPU/Rank {tag}") if show_pbar else traj_chunk
 
-    for atoms in iterator:
+    for local_i, atoms in enumerate(iterator):
+        atoms.info["orig_frame_index"] = int(raw_start + local_i * args.stride)
         calc.calculate(atoms)
         atoms.calc = copy(calc)
 
@@ -60,21 +147,16 @@ def process_chunk(device_str: str, start_idx: int, end_idx: int, args: argparse.
             if args.threshold <= frame_max_unc <= args.threshold_max:
                 traj_above_thresh.append(atoms)
 
-    write(tmp_out, traj_chunk)
+    write_fn(tmp_out, traj_chunk)
     if len(traj_above_thresh) > 0:
-        write(tmp_thresh, traj_above_thresh)
+        write_fn(tmp_thresh, traj_above_thresh)
 
-    np.save(tmp_unc, np.array(uncertainties))
+    np.save(tmp_unc, np.array(uncertainties, dtype=np.float64))
     return uncertainties
 
 
 def merge_and_plot(num_chunks: int | None, args: argparse.Namespace) -> None:
-    """Merge temporary worker outputs and write uncertainty statistics, histogram data, and plot."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+    """Merge temporary worker outputs and delegate statistics/CDF/plotting to analysis.py."""
     print("\nINFO      | Checking and merging temporary files...")
 
     unc_files = glob.glob("tmp_unc_rank*.npy")
@@ -134,90 +216,18 @@ def merge_and_plot(num_chunks: int | None, args: argparse.Namespace) -> None:
             os.remove(fname)
 
     if len(all_uncertainties) > 0:
-        unc = np.array(all_uncertainties)
-        n_total = len(unc)
-        in_window = (unc >= args.threshold) & (unc <= args.threshold_max)
-        n_selected = int(np.sum(in_window))
-        pct_selected = (n_selected / n_total) * 100 if n_total > 0 else 0.0
-
-        print("\n" + "=" * 50)
-        print("      MACE UNCERTAINTY STATISTICS        ")
-        print("=" * 50)
-        print(f"Total configurations:       {n_total}")
-        print(f"Interval (Window):          [{args.threshold:.4f}, {args.threshold_max:.4f}] eV/Å")
-        print(f"Selected frames (window): {n_selected} ({pct_selected:.2f}%)")
-        print(f"Max uncertainty found:     {unc.max():.4f} eV/Å")
-        print(f"Mean uncertainty:          {unc.mean():.4f} eV/Å")
-        print("=" * 50 + "\n")
-
-        max_bin_val = max(
-            unc.max() * 1.05,
-            args.threshold_max * 1.2 if args.threshold_max != float("inf") else args.threshold * 2,
+        write_uncertainty_outputs(
+            uncertainties=all_uncertainties,
+            threshold=args.threshold,
+            threshold_max=args.threshold_max,
+            stride=args.stride,
+            out_data=args.out_data,
+            out_raw=args.out_raw,
+            out_cdf=getattr(args, "out_cdf", None),
+            summary_file=getattr(args, "summary_file", None),
+            plotfile=args.plotfile,
+            cdf_plotfile=getattr(args, "cdf_plotfile", None),
         )
-        bins = np.linspace(0, max_bin_val, 60)
-        bin_width = bins[1] - bins[0]
-
-        h1, x_edges = np.histogram(unc, bins=bins)
-        h2, _ = np.histogram(unc[in_window], bins=bins)
-        x_centers = (x_edges[:-1] + x_edges[1:]) / 2
-
-        if args.out_data:
-            hist_data = np.column_stack((x_centers, h1, h2, x_edges[:-1], x_edges[1:]))
-            header = (
-                f"MACE Uncertainty Histogram Data\n"
-                f"Window: [{args.threshold:.4f}, {args.threshold_max:.4f}] eV/A | Total Frames: {n_total} | Selected: {n_selected}\n"
-                f"Columns:\n"
-                f"1: bin_center [eV/A]\n"
-                f"2: count_all\n"
-                f"3: count_selected_in_window\n"
-                f"4: bin_left [eV/A]\n"
-                f"5: bin_right [eV/A]"
-            )
-            np.savetxt(args.out_data, hist_data, fmt="%.6f %d %d %.6f %.6f", header=header)
-            print(f"INFO      | Histogram data saved in: {args.out_data}")
-
-        if args.out_raw:
-            raw_data = np.column_stack((np.arange(len(unc)), unc))
-            np.savetxt(args.out_raw, raw_data, fmt="%d %.6f", header="Frame_Index Uncertainty[eV/A]")
-            print(f"INFO      | Raw uncertainties saved in: {args.out_raw}")
-
-        fig, ax = plt.subplots(figsize=(6, 4.5), dpi=150)
-        ax.bar(x_centers, h1, width=bin_width, color="#1f77b4", alpha=0.4, label="All configurations")
-        max_lbl = args.threshold_max if args.threshold_max != float("inf") else "inf"
-        ax.bar(
-            x_centers,
-            h2,
-            width=bin_width,
-            color="#2ca02c",
-            alpha=0.7,
-            label=f"Selected Window [{args.threshold:.4f}, {max_lbl}]",
-        )
-        ax.axvline(
-            args.threshold,
-            color="red",
-            linestyle="--",
-            linewidth=1.2,
-            alpha=0.8,
-            label="Lower Threshold",
-        )
-        if args.threshold_max != float("inf"):
-            ax.axvline(
-                args.threshold_max,
-                color="orange",
-                linestyle="--",
-                linewidth=1.2,
-                alpha=0.8,
-                label="Upper Threshold",
-            )
-        ax.set_xlabel(r"Uncertainty on forces $\sigma_{max}^{(MACE)}$ [eV/Å]")
-        ax.set_ylabel("Number of configurations")
-        ax.set_title("Uncertainty Distribution (Committee MACE)")
-        ax.legend(frameon=True, loc="upper right")
-        ax.grid(True, linestyle=":", alpha=0.5)
-
-        plt.tight_layout()
-        plt.savefig(args.plotfile)
-        print(f"INFO      | Plot saved successfully in: {args.plotfile}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -233,9 +243,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--threshold", type=float, default=0.06)
     parser.add_argument("--threshold_max", type=float, default=float("inf"))
+    parser.add_argument("--enable_cueq", action="store_true", help="Enable cuEquivariance acceleration")
+    parser.add_argument(
+        "--default_dtype",
+        type=str,
+        default="float64",
+        choices=("float64", "float32"),
+        help="Floating point precision for MACECalculator",
+    )
     parser.add_argument("--plotfile", type=str, default="uncertainty_hist.png")
+    parser.add_argument("--cdf_plotfile", type=str, default="uncertainty_cdf.png")
     parser.add_argument("--out_data", type=str, default=None)
     parser.add_argument("--out_raw", type=str, default=None)
+    parser.add_argument("--out_cdf", type=str, default="uncertainty_cdf.dat")
+    parser.add_argument("--summary_file", type=str, default="mace_uncertainty_summary.txt")
     parser.add_argument("--num_gpus", type=int, default=None)
     parser.add_argument("--merge_only", action="store_true", help="Perform only the merge step")
     return parser
@@ -244,7 +265,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     import torch
     import torch.multiprocessing as mp
-    from ase.io import read
 
     mp.set_start_method("spawn", force=True)
 
@@ -258,12 +278,17 @@ def main(argv: list[str] | None = None) -> None:
         args.file = m_cfg["input_file"]
         args.outfile = m_cfg["output_file"]
         args.out_thresh = m_cfg["out_thresh"]
-        args.stride = m_cfg.get("stride", 1)
+        args.stride = int(m_cfg.get("stride", 1))
         args.threshold = float(m_cfg.get("threshold", 0.06))
         args.threshold_max = float(m_cfg.get("threshold_max", float("inf")))
+        args.enable_cueq = bool(m_cfg.get("enable_cueq", False))
+        args.default_dtype = str(m_cfg.get("default_dtype", "float64"))
         args.plotfile = m_cfg.get("plotfile", "uncertainty_histogram.png")
+        args.cdf_plotfile = m_cfg.get("cdf_plotfile", "uncertainty_cdf.png")
         args.out_data = m_cfg.get("out_data", None)
         args.out_raw = m_cfg.get("out_raw", None)
+        args.out_cdf = m_cfg.get("out_cdf", "uncertainty_cdf.dat")
+        args.summary_file = m_cfg.get("summary_file", "mace_uncertainty_summary.txt")
         if m_cfg.get("num_gpus") is not None:
             args.num_gpus = m_cfg["num_gpus"]
 
@@ -280,33 +305,34 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if slurm_rank == 0:
-        print(f"INFO      | Reading total length of {args.file}...")
+        print(f"INFO      | Counting frames (streaming) in {args.file}...")
 
-    full_traj_len = len(read(args.file, index=f"::{args.stride}"))
+    total_raw_frames = count_xyz_frames(args.file)
+    total_eval_frames = len(range(0, total_raw_frames, args.stride)) if total_raw_frames > 0 else 0
 
     # Mode 1: Multi-Task SLURM (srun with SLURM_NTASKS > 1)
     if slurm_tasks > 1:
-        chunk_size = int(np.ceil(full_traj_len / slurm_tasks))
-        start_idx = slurm_rank * chunk_size
-        end_idx = min((slurm_rank + 1) * chunk_size, full_traj_len)
+        chunks = compute_stride_chunks(total_raw_frames, args.stride, slurm_tasks)
 
         if slurm_rank == 0:
             print(f"INFO      | Running in Slurm Distributed Mode across {slurm_tasks} tasks.")
-            print(f"INFO      | Total frames to process: {full_traj_len}")
-            print(f"INFO      | Frames per task: ~{chunk_size}")
+            print(f"INFO      | Total raw frames: {total_raw_frames} | Stride: {args.stride} | To evaluate: {total_eval_frames}")
 
-        print(
-            f"[Rank {slurm_rank}] Assigned frames: {start_idx} to {end_idx} "
-            f"(Total: {max(0, end_idx - start_idx)})"
-        )
-
-        if start_idx < full_traj_len:
+        if slurm_rank < len(chunks):
+            _, raw_start, raw_stop = chunks[slurm_rank]
+            n_local = len(range(raw_start, raw_stop, args.stride))
+            print(
+                f"[Rank {slurm_rank}] Assigned raw slice [{raw_start}:{raw_stop}:{args.stride}] "
+                f"(Total: {n_local})"
+            )
             local_rank = int(os.environ.get("SLURM_LOCALID", "0"))
             if torch.cuda.is_available():
                 device_str = f"cuda:{local_rank}" if local_rank < torch.cuda.device_count() else "cuda:0"
             else:
                 device_str = "cpu"
-            process_chunk(device_str, start_idx, end_idx, args, tag=slurm_rank)
+            process_chunk(device_str, raw_start, raw_stop, args, tag=slurm_rank)
+        else:
+            print(f"[Rank {slurm_rank}] Assigned raw slice: empty (0 frames)")
 
     # Mode 2: Single SLURM task -> Local Multiprocessing if N_GPU > 1, else single GPU/CPU
     else:
@@ -317,34 +343,33 @@ def main(argv: list[str] | None = None) -> None:
         )
 
         if n_gpus > 1:
-            chunk_size = int(np.ceil(full_traj_len / n_gpus))
+            chunks = compute_stride_chunks(total_raw_frames, args.stride, n_gpus)
             print(f"INFO      | Running in Local Multi-GPU Mode on 1 node with {n_gpus} GPUs.")
-            print(f"INFO      | Total frames to process: {full_traj_len}")
-            print(f"INFO      | Frames per GPU: ~{chunk_size}")
+            print(f"INFO      | Total raw frames: {total_raw_frames} | Stride: {args.stride} | To evaluate: {total_eval_frames}")
 
             with mp.Pool(processes=n_gpus) as pool:
                 results = []
-                for i in range(n_gpus):
-                    s_idx = i * chunk_size
-                    e_idx = min((i + 1) * chunk_size, full_traj_len)
-                    if s_idx >= full_traj_len:
-                        break
+                for rank_i, raw_start, raw_stop in chunks:
+                    n_local = len(range(raw_start, raw_stop, args.stride))
                     print(
-                        f"[GPU {i}] Assigned frames: {s_idx} to {e_idx} "
-                        f"(Total: {max(0, e_idx - s_idx)})"
+                        f"[GPU {rank_i}] Assigned raw slice [{raw_start}:{raw_stop}:{args.stride}] "
+                        f"(Total: {n_local})"
                     )
-                    res = pool.apply_async(process_chunk, (f"cuda:{i}", s_idx, e_idx, args, i))
+                    res = pool.apply_async(
+                        process_chunk, (f"cuda:{rank_i}", raw_start, raw_stop, args, rank_i)
+                    )
                     results.append(res)
 
                 for res in results:
                     res.get()
 
-            merge_and_plot(n_gpus, args)
+            merge_and_plot(len(chunks) or 1, args)
         else:
             print("INFO      | Running on 1 single GPU / CPU Process.")
-            print(f"INFO      | Total frames to process: {full_traj_len}")
+            print(f"INFO      | Total raw frames: {total_raw_frames} | Stride: {args.stride} | To evaluate: {total_eval_frames}")
             device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-            process_chunk(device_str, 0, full_traj_len, args, tag=0)
+            if total_raw_frames > 0:
+                process_chunk(device_str, 0, total_raw_frames, args, tag=0)
             merge_and_plot(1, args)
 
 

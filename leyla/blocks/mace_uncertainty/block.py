@@ -6,7 +6,7 @@ from pathlib import Path
 
 from leyla.blocks.base import BaseBlock, BlockContext, BlockResult
 from leyla.core.slurm import render_slurm_script, write_slurm_script
-from leyla.core.utils import ensure_dir, find_file, log, stage_file
+from leyla.core.utils import ensure_dir, find_file, log, stage_file, to_posix_path
 
 
 class MaceUncertaintyBlock(BaseBlock):
@@ -75,16 +75,28 @@ class MaceUncertaintyBlock(BaseBlock):
         if not self.stage_custom_job_script_if_configured(ctx, slurm_cfg, script_path):
             python_bin = slurm_cfg["python_bin"]
             ntasks = int(slurm_cfg.get("ntasks", 1))
+            extra_env: dict[str, str] = {}
+            pre_cmds = ""
+            if blk_cfg.get("enable_cueq"):
+                nvrtc_cache = to_posix_path(slurm_cfg["nvrtc_cache_dir"])
+                extra_env["CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR"] = f'"{nvrtc_cache}"'
+                extra_env["CUEQUIVARIANCE_OPS_PARALLEL_COMPILE"] = "1"
+                pre_cmds = 'mkdir -p "$CUEQUIVARIANCE_OPS_NVRTC_CACHE_DIR"\n\n'
+
             if ntasks > 1:
                 body = (
+                    f"{pre_cmds}"
                     "# 1. Calculation phase distributed on multi-GPU\n"
                     f"srun {python_bin} -m leyla.blocks.mace_uncertainty.worker --config leyla_config.yaml\n\n"
                     "# 2. Merge phase\n"
                     f"{python_bin} -m leyla.blocks.mace_uncertainty.worker --config leyla_config.yaml --merge_only"
                 )
             else:
-                body = f"{python_bin} -m leyla.blocks.mace_uncertainty.worker --config leyla_config.yaml"
-            script_content = render_slurm_script(slurm_cfg, body)
+                body = (
+                    f"{pre_cmds}"
+                    f"{python_bin} -m leyla.blocks.mace_uncertainty.worker --config leyla_config.yaml"
+                )
+            script_content = render_slurm_script(slurm_cfg, body, extra_env=extra_env or None)
             write_slurm_script(script_path, script_content)
 
         job_id = ctx.slurm_runner.submit_job(script_name, work_dir, dry_run=ctx.dry_run)

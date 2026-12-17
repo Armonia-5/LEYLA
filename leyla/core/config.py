@@ -136,6 +136,14 @@ DEFAULT_OUTLIER_FILTER_CONFIG: dict[str, Any] = {
 }
 
 
+DEFAULT_MACE_UNCERTAINTY_DEFAULTS: dict[str, Any] = {
+    "enable_cueq": False,
+    "default_dtype": "float64",
+    "cdf_plotfile": "uncertainty_cdf.png",
+    "out_cdf": "uncertainty_cdf.dat",
+    "summary_file": "mace_uncertainty_summary.txt",
+}
+
 DEFAULT_SOAP_FILTER_DEFAULTS: dict[str, Any] = {
     "summary_file": "soap_summary.txt",
     "selection_mode": "threshold",
@@ -206,6 +214,11 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
                 for sk, sv in default_slurm.items():
                     block_slurm.setdefault(sk, copy.deepcopy(sv))
 
+    # Ensure mace_uncertainty Spec 3 defaults are populated (enable_cueq=False for V1 YAML fallback)
+    if "mace_uncertainty" in blocks and isinstance(blocks["mace_uncertainty"], dict):
+        for mk, mv in DEFAULT_MACE_UNCERTAINTY_DEFAULTS.items():
+            blocks["mace_uncertainty"].setdefault(mk, copy.deepcopy(mv))
+
     # Ensure soap_filter Spec 2 defaults are populated while preserving V1 parity
     if "soap_filter" in blocks and isinstance(blocks["soap_filter"], dict):
         for sk, sv in DEFAULT_SOAP_FILTER_DEFAULTS.items():
@@ -274,6 +287,42 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(
                 f"blocks.{block_name}.slurm.profile='{profile_name}' does not exist in cluster.profiles "
                 f"(available: {', '.join(sorted(profiles))})."
+            )
+
+    mace_unc_cfg = blocks.get("mace_uncertainty")
+    if mace_unc_cfg:
+        dtype_val = str(mace_unc_cfg.get("default_dtype", "float64")).strip()
+        if dtype_val not in ("float64", "float32"):
+            raise ConfigError(
+                f"blocks.mace_uncertainty.default_dtype='{dtype_val}' is invalid "
+                "(expected 'float64' or 'float32')."
+            )
+        enable_cueq_val = mace_unc_cfg.get("enable_cueq", False)
+        if not isinstance(enable_cueq_val, bool):
+            raise ConfigError(
+                f"blocks.mace_uncertainty.enable_cueq={enable_cueq_val!r} must be a boolean."
+            )
+        if "stride" in mace_unc_cfg:
+            stride_val = mace_unc_cfg["stride"]
+            if (
+                isinstance(stride_val, bool)
+                or not isinstance(stride_val, int)
+                or stride_val < 1
+            ):
+                raise ConfigError(
+                    f"blocks.mace_uncertainty.stride={stride_val!r} must be an integer >= 1."
+                )
+        t_min = mace_unc_cfg.get("threshold")
+        t_max = mace_unc_cfg.get("threshold_max")
+        if (
+            t_min is not None
+            and t_max is not None
+            and not isinstance(t_min, bool)
+            and not isinstance(t_max, bool)
+            and float(t_min) > float(t_max)
+        ):
+            raise ConfigError(
+                f"blocks.mace_uncertainty.threshold ({t_min}) cannot exceed threshold_max ({t_max})."
             )
 
     soap_cfg = blocks.get("soap_filter")
