@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
+import time
 
 from leyla import __version__
+from leyla.core.checker import format_check_report, run_preflight_checks
 from leyla.core.config import ConfigError, load_config
+from leyla.core.monitor import collect_monitor_snapshot, format_monitor_report
 from leyla.core.orchestrator import PipelineOrchestrator
 from leyla.core.registry import ContractValidationError, get_default_registry
 from leyla.core.utils import find_file, log, print_banner
 
 
-def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_selector_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--from",
         dest="from_block",
@@ -61,6 +65,10 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         default=".",
         help="Working root directory where step folders are created (default: current directory)",
     )
+
+
+def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_selector_arguments(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -87,6 +95,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate contracts and run a contiguous range or explicit list of blocks",
     )
     _add_run_arguments(run_parser)
+
+    check_parser = subparsers.add_parser(
+        "check",
+        help="Run fast read-only pre-flight validation on config, chemistry, and inputs",
+    )
+    _add_selector_arguments(check_parser)
+    check_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings as errors (exit code 1)",
+    )
+    check_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+
+    monitor_parser = subparsers.add_parser(
+        "monitor",
+        help="Monitor live/offline progress and ETA of MACE training and CP2K REFTRAJ",
+    )
+    monitor_parser.add_argument(
+        "--config",
+        type=str,
+        default="leyla_config.yaml",
+        help="Path to YAML configuration file",
+    )
+    monitor_parser.add_argument(
+        "--root",
+        type=str,
+        default=".",
+        help="Working root directory containing step folders (default: current directory)",
+    )
+    monitor_parser.add_argument(
+        "--only",
+        choices=("all", "training", "reftraj"),
+        default="all",
+        help="Which section(s) to monitor",
+    )
+    monitor_parser.add_argument(
+        "--head",
+        type=str,
+        default="Default",
+        help="MACE head name to monitor in mace_training.log (default: Default)",
+    )
+    monitor_parser.add_argument(
+        "--watch",
+        type=float,
+        default=None,
+        help="Refresh interval in seconds (runs until Ctrl+C)",
+    )
+    monitor_parser.add_argument(
+        "--no-squeue",
+        action="store_true",
+        help="Disable calling squeue (pure log inspection)",
+    )
+    monitor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
 
     return parser
 
@@ -174,6 +243,74 @@ def handle_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_check(args: argparse.Namespace) -> int:
+    if args.blocks and (
+        args.from_block or args.to_block or args.start is not None or args.end is not None
+    ):
+        log("Cannot combine --blocks with --from/--to or --start/--end.", "ERROR")
+        return 2
+    if (args.start is not None or args.end is not None) and (args.from_block or args.to_block):
+        log("Cannot combine --start/--end with --from/--to.", "ERROR")
+        return 2
+
+    root_dir = Path(args.root).resolve()
+    src_dir = Path(__file__).resolve().parents[1]
+    config_path = find_file(args.config, root_dir, src_dir)
+
+    report = run_preflight_checks(
+        config_path=config_path,
+        root_dir=root_dir,
+        block_names=list(args.blocks) if args.blocks else None,
+        from_block=args.from_block,
+        to_block=args.to_block,
+        start=args.start,
+        end=args.end,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(strict=args.strict), indent=2))
+    else:
+        print(format_check_report(report, strict=args.strict))
+    return report.exit_code(strict=args.strict)
+
+
+def handle_monitor(args: argparse.Namespace) -> int:
+    root_dir = Path(args.root).resolve()
+    src_dir = Path(__file__).resolve().parents[1]
+    config_path = find_file(args.config, root_dir, src_dir)
+
+    if not config_path.exists():
+        log(f"Configuration file '{config_path}' not found!", "ERROR")
+        return 1
+
+    try:
+        cfg = load_config(config_path)
+    except (ConfigError, FileNotFoundError) as exc:
+        log(str(exc), "ERROR")
+        return 1
+
+    use_squeue = not bool(args.no_squeue)
+    try:
+        while True:
+            snapshot = collect_monitor_snapshot(
+                cfg=cfg,
+                root_dir=root_dir,
+                only=args.only,
+                head=args.head,
+                use_squeue=use_squeue,
+            )
+            if args.json:
+                print(json.dumps(snapshot, indent=2))
+            else:
+                print(format_monitor_report(snapshot))
+
+            if args.watch is None or args.watch <= 0:
+                break
+            time.sleep(args.watch)
+    except KeyboardInterrupt:
+        print("\nMonitor stopped by user.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -188,6 +325,10 @@ def main(argv: list[str] | None = None) -> int:
         return handle_list()
     if args.command == "run":
         return handle_run(args)
+    if args.command == "check":
+        return handle_check(args)
+    if args.command == "monitor":
+        return handle_monitor(args)
 
     parser.print_help()
     return 0

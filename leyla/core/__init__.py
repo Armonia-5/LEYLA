@@ -26,6 +26,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "render_sbatch_headers": ("leyla.core.slurm", "render_sbatch_headers"),
     "render_slurm_script": ("leyla.core.slurm", "render_slurm_script"),
     "write_slurm_script": ("leyla.core.slurm", "write_slurm_script"),
+    "run_preflight_checks": ("leyla.core.checker", "run_preflight_checks"),
+    "format_check_report": ("leyla.core.checker", "format_check_report"),
+    "collect_monitor_snapshot": ("leyla.core.monitor", "collect_monitor_snapshot"),
+    "format_monitor_report": ("leyla.core.monitor", "format_monitor_report"),
 }
 
 __all__ = sorted(_EXPORTS)
