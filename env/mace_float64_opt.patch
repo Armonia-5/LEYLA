@@ -1,0 +1,663 @@
+diff --git a/mace/cli/run_train.py b/mace/cli/run_train.py
+index 3cd50e30..179b5224 100644
+--- a/mace/cli/run_train.py
++++ b/mace/cli/run_train.py
+@@ -874,7 +874,9 @@ def run(args) -> None:
+         )
+         args.enable_oeq = False
+     if args.enable_cueq and not args.only_cueq:
+-        logging.info("Converting model to CUEQ for accelerated training")
++        logging.info(
++            f"Converting model to CUEQ for accelerated training (conv_fusion={args.cueq_conv_fusion})"
++        )
+         assert model.__class__.__name__ in [
+             "MACE",
+             "ScaleShiftMACE",
+diff --git a/mace/modules/blocks.py b/mace/modules/blocks.py
+index 97515e2a..23a46068 100644
+--- a/mace/modules/blocks.py
++++ b/mace/modules/blocks.py
+@@ -17,6 +17,7 @@ from e3nn.util.jit import compile_mode
+ 
+ from mace.modules.gate import GatedEquivariantBlock
+ from mace.modules.wrapper_ops import (
++    CueqConvFusionWrapper,
+     CuEquivarianceConfig,
+     FullyConnectedTensorProduct,
+     Linear,
+@@ -41,6 +42,52 @@ from .radial import (
+ )
+ 
+ 
++@torch.jit.unused
++def _run_cueq_conv_fusion_with_weights(
++    conv_tp: torch.nn.Module,
++    conv_tp_weights: torch.nn.Module,
++    node_feats: torch.Tensor,
++    edge_attrs: torch.Tensor,
++    edge_feats: torch.Tensor,
++    cutoff: Optional[torch.Tensor],
++    edge_index: torch.Tensor,
++    lammps_class: Optional[Any] = None,
++) -> torch.Tensor:
++    """Compute tp_weights and fused conv_tp with pre-MLP shape bucketing in training."""
++    if lammps_class is None and isinstance(conv_tp, CueqConvFusionWrapper):
++        (
++            node_feats_conv,
++            edge_attrs_conv,
++            edge_feats_conv,
++            cutoff_conv,
++            edge_index_conv,
++            n_real_bucket,
++        ) = conv_tp.pad_for_conv_fusion(
++            node_feats=node_feats,
++            edge_attrs=edge_attrs,
++            edge_feats=edge_feats,
++            cutoff=cutoff,
++            edge_index=edge_index,
++        )
++        tp_weights = conv_tp_weights(edge_feats_conv)
++        if cutoff_conv is not None:
++            tp_weights = tp_weights * cutoff_conv
++        message = conv_tp(
++            node_feats_conv,
++            edge_attrs_conv,
++            tp_weights,
++            edge_index_conv,
++            prebucketed=(n_real_bucket is not None),
++        )
++        if n_real_bucket is not None:
++            message = message[:n_real_bucket]
++        return message
++    tp_weights = conv_tp_weights(edge_feats)
++    if cutoff is not None:
++        tp_weights = tp_weights * cutoff
++    return conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
++
++
+ @compile_mode("script")
+ class LinearNodeEmbeddingBlock(torch.nn.Module):
+     def __init__(
+@@ -910,20 +957,31 @@ class RealAgnosticInteractionBlock(InteractionBlock):
+             lammps_natoms=lammps_natoms,
+             first_layer=first_layer,
+         )
+-        tp_weights = self.conv_tp_weights(edge_feats)
+-        if cutoff is not None:
+-            tp_weights = tp_weights * cutoff
+-
+         message = None
+-        if hasattr(self, "conv_fusion"):
+-            message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
+-        else:
+-            mji = self.conv_tp(
+-                node_feats[edge_index[0]], edge_attrs, tp_weights
+-            )  # [n_nodes, irreps]
+-            message = scatter_sum(
+-                src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++        if hasattr(self, "conv_fusion") and not torch.jit.is_scripting():
++            message = _run_cueq_conv_fusion_with_weights(
++                conv_tp=self.conv_tp,
++                conv_tp_weights=self.conv_tp_weights,
++                node_feats=node_feats,
++                edge_attrs=edge_attrs,
++                edge_feats=edge_feats,
++                cutoff=cutoff,
++                edge_index=edge_index,
++                lammps_class=lammps_class,
+             )
++        else:
++            tp_weights = self.conv_tp_weights(edge_feats)
++            if cutoff is not None:
++                tp_weights = tp_weights * cutoff
++            if hasattr(self, "conv_fusion"):
++                message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
++            else:
++                mji = self.conv_tp(
++                    node_feats[edge_index[0]], edge_attrs, tp_weights
++                )  # [n_nodes, irreps]
++                message = scatter_sum(
++                    src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++                )
+         message = self.truncate_ghosts(message, n_real)
+         node_attrs = self.truncate_ghosts(node_attrs, n_real)
+         message = self.linear(message) / self.avg_num_neighbors
+@@ -1014,19 +1072,31 @@ class RealAgnosticResidualInteractionBlock(InteractionBlock):
+             lammps_natoms=lammps_natoms,
+             first_layer=first_layer,
+         )
+-        tp_weights = self.conv_tp_weights(edge_feats)
+-        if cutoff is not None:
+-            tp_weights = tp_weights * cutoff
+         message = None
+-        if hasattr(self, "conv_fusion"):
+-            message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
+-        else:
+-            mji = self.conv_tp(
+-                node_feats[edge_index[0]], edge_attrs, tp_weights
+-            )  # [n_nodes, irreps]
+-            message = scatter_sum(
+-                src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++        if hasattr(self, "conv_fusion") and not torch.jit.is_scripting():
++            message = _run_cueq_conv_fusion_with_weights(
++                conv_tp=self.conv_tp,
++                conv_tp_weights=self.conv_tp_weights,
++                node_feats=node_feats,
++                edge_attrs=edge_attrs,
++                edge_feats=edge_feats,
++                cutoff=cutoff,
++                edge_index=edge_index,
++                lammps_class=lammps_class,
+             )
++        else:
++            tp_weights = self.conv_tp_weights(edge_feats)
++            if cutoff is not None:
++                tp_weights = tp_weights * cutoff
++            if hasattr(self, "conv_fusion"):
++                message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
++            else:
++                mji = self.conv_tp(
++                    node_feats[edge_index[0]], edge_attrs, tp_weights
++                )  # [n_nodes, irreps]
++                message = scatter_sum(
++                    src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++                )
+         message = self.truncate_ghosts(message, n_real)
+         node_attrs = self.truncate_ghosts(node_attrs, n_real)
+         sc = self.truncate_ghosts(sc, n_real)
+@@ -1128,24 +1198,37 @@ class RealAgnosticDensityInteractionBlock(InteractionBlock):
+             lammps_natoms=lammps_natoms,
+             first_layer=first_layer,
+         )
+-        tp_weights = self.conv_tp_weights(edge_feats)
+         edge_density = torch.tanh(self.density_fn(edge_feats) ** 2)
+         if cutoff is not None:
+-            tp_weights = tp_weights * cutoff
+             edge_density = edge_density * cutoff
+         density = scatter_sum(
+             src=edge_density, index=receiver, dim=0, dim_size=num_nodes
+         )  # [n_nodes, 1]
+         message = None
+-        if hasattr(self, "conv_fusion"):
+-            message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
+-        else:
+-            mji = self.conv_tp(
+-                node_feats[edge_index[0]], edge_attrs, tp_weights
+-            )  # [n_nodes, irreps]
+-            message = scatter_sum(
+-                src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++        if hasattr(self, "conv_fusion") and not torch.jit.is_scripting():
++            message = _run_cueq_conv_fusion_with_weights(
++                conv_tp=self.conv_tp,
++                conv_tp_weights=self.conv_tp_weights,
++                node_feats=node_feats,
++                edge_attrs=edge_attrs,
++                edge_feats=edge_feats,
++                cutoff=cutoff,
++                edge_index=edge_index,
++                lammps_class=lammps_class,
+             )
++        else:
++            tp_weights = self.conv_tp_weights(edge_feats)
++            if cutoff is not None:
++                tp_weights = tp_weights * cutoff
++            if hasattr(self, "conv_fusion"):
++                message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
++            else:
++                mji = self.conv_tp(
++                    node_feats[edge_index[0]], edge_attrs, tp_weights
++                )  # [n_nodes, irreps]
++                message = scatter_sum(
++                    src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++                )
+ 
+         message = self.truncate_ghosts(message, n_real)
+         node_attrs = self.truncate_ghosts(node_attrs, n_real)
+@@ -1251,25 +1334,38 @@ class RealAgnosticDensityResidualInteractionBlock(InteractionBlock):
+             lammps_natoms=lammps_natoms,
+             first_layer=first_layer,
+         )
+-        tp_weights = self.conv_tp_weights(edge_feats)
+         edge_density = torch.tanh(self.density_fn(edge_feats) ** 2)
+         if cutoff is not None:
+-            tp_weights = tp_weights * cutoff
+             edge_density = edge_density * cutoff
+         density = scatter_sum(
+             src=edge_density, index=receiver, dim=0, dim_size=num_nodes
+         )  # [n_nodes, 1]
+ 
+         message = None
+-        if hasattr(self, "conv_fusion"):
+-            message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
+-        else:
+-            mji = self.conv_tp(
+-                node_feats[edge_index[0]], edge_attrs, tp_weights
+-            )  # [n_nodes, irreps]
+-            message = scatter_sum(
+-                src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++        if hasattr(self, "conv_fusion") and not torch.jit.is_scripting():
++            message = _run_cueq_conv_fusion_with_weights(
++                conv_tp=self.conv_tp,
++                conv_tp_weights=self.conv_tp_weights,
++                node_feats=node_feats,
++                edge_attrs=edge_attrs,
++                edge_feats=edge_feats,
++                cutoff=cutoff,
++                edge_index=edge_index,
++                lammps_class=lammps_class,
+             )
++        else:
++            tp_weights = self.conv_tp_weights(edge_feats)
++            if cutoff is not None:
++                tp_weights = tp_weights * cutoff
++            if hasattr(self, "conv_fusion"):
++                message = self.conv_tp(node_feats, edge_attrs, tp_weights, edge_index)
++            else:
++                mji = self.conv_tp(
++                    node_feats[edge_index[0]], edge_attrs, tp_weights
++                )  # [n_nodes, irreps]
++                message = scatter_sum(
++                    src=mji, index=edge_index[1], dim=0, dim_size=node_feats.shape[0]
++                )
+ 
+         message = self.truncate_ghosts(message, n_real)
+         node_attrs = self.truncate_ghosts(node_attrs, n_real)
+diff --git a/mace/modules/loss.py b/mace/modules/loss.py
+index 7406abcc..9599b7f2 100644
+--- a/mace/modules/loss.py
++++ b/mace/modules/loss.py
+@@ -117,15 +117,25 @@ def weighted_mean_squared_virials(
+ # ------------------------------------------------------------------------------
+ 
+ 
++def _expand_graph_weights_to_atoms(
++    values: torch.Tensor, ref: Batch
++) -> torch.Tensor:
++    """Broadcast per-graph weights [n_graphs] to per-atom [n_atoms] without CPU sync."""
++    batch = getattr(ref, "batch", None)
++    if batch is not None:
++        return values[batch]
++    repeats = ref.ptr[1:] - ref.ptr[:-1]
++    n_atoms = ref["forces"].shape[0] if "forces" in ref else None
++    return torch.repeat_interleave(values, repeats, output_size=n_atoms)
++
++
+ def mean_squared_error_forces(
+     ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+ ) -> torch.Tensor:
+-    # Repeat per-graph weights to per-atom level.
+-    configs_weight = torch.repeat_interleave(
+-        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+-    ).unsqueeze(-1)
+-    configs_forces_weight = torch.repeat_interleave(
+-        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
++    # Broadcast per-graph weights to per-atom level without repeat_interleave sync.
++    configs_weight = _expand_graph_weights_to_atoms(ref.weight, ref).unsqueeze(-1)
++    configs_forces_weight = _expand_graph_weights_to_atoms(
++        ref.forces_weight, ref
+     ).unsqueeze(-1)
+     raw_loss = (
+         configs_weight
+@@ -138,11 +148,9 @@ def mean_squared_error_forces(
+ def mean_normed_error_forces(
+     ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+ ) -> torch.Tensor:
+-    # Repeat per-graph weights to per-atom level.
+-    configs_weight = torch.repeat_interleave(ref.weight, ref.ptr[1:] - ref.ptr[:-1])
+-    configs_forces_weight = torch.repeat_interleave(
+-        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+-    )
++    # Broadcast per-graph weights to per-atom level without repeat_interleave sync.
++    configs_weight = _expand_graph_weights_to_atoms(ref.weight, ref)
++    configs_forces_weight = _expand_graph_weights_to_atoms(ref.forces_weight, ref)
+     raw_loss = (
+         configs_weight
+         * configs_forces_weight
+@@ -205,11 +213,9 @@ def weighted_mean_squared_error_polarizability(
+ def conditional_mse_forces(
+     ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+ ) -> torch.Tensor:
+-    configs_weight = torch.repeat_interleave(
+-        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+-    ).unsqueeze(-1)
+-    configs_forces_weight = torch.repeat_interleave(
+-        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
++    configs_weight = _expand_graph_weights_to_atoms(ref.weight, ref).unsqueeze(-1)
++    configs_forces_weight = _expand_graph_weights_to_atoms(
++        ref.forces_weight, ref
+     ).unsqueeze(-1)
+     # Define multiplication factors for different regimes.
+     factors = torch.tensor(
+@@ -381,9 +387,9 @@ class WeightedHuberEnergyForcesStressLoss(torch.nn.Module):
+         # (its target is zero-filled), so they scale the element-wise loss, as
+         # in the weighted MSE losses.
+         num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+-        configs_weight = torch.repeat_interleave(ref.weight, num_atoms).unsqueeze(-1)
+-        configs_forces_weight = torch.repeat_interleave(
+-            ref.forces_weight, num_atoms
++        configs_weight = _expand_graph_weights_to_atoms(ref.weight, ref).unsqueeze(-1)
++        configs_forces_weight = _expand_graph_weights_to_atoms(
++            ref.forces_weight, ref
+         ).unsqueeze(-1)
+         loss_energy = (
+             ref.weight
+@@ -460,15 +466,15 @@ class UniversalLoss(torch.nn.Module):
+         num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+         configs_stress_weight = ref.stress_weight.view(-1, 1, 1)
+         configs_energy_weight = ref.energy_weight
+-        configs_forces_weight = torch.repeat_interleave(
+-            ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
++        configs_forces_weight = _expand_graph_weights_to_atoms(
++            ref.forces_weight, ref
+         ).unsqueeze(-1)
+-        configs_magforces_weight = torch.repeat_interleave(
+-            ref.magforces_weight, ref.ptr[1:] - ref.ptr[:-1]
++        configs_magforces_weight = _expand_graph_weights_to_atoms(
++            ref.magforces_weight, ref
+         ).unsqueeze(-1)
+         # The property weights multiply the huber arguments, which is what masks
+         # a missing label. The config weight multiplies the huber term itself.
+-        configs_weight = torch.repeat_interleave(ref.weight, num_atoms).unsqueeze(-1)
++        configs_weight = _expand_graph_weights_to_atoms(ref.weight, ref).unsqueeze(-1)
+         # reduce_loss with ddp=False is the plain mean
+         loss_energy = reduce_loss(
+             ref.weight
+diff --git a/mace/modules/utils.py b/mace/modules/utils.py
+index 739b7adc..9cffb126 100644
+--- a/mace/modules/utils.py
++++ b/mace/modules/utils.py
+@@ -142,16 +142,49 @@ def get_symmetric_displacement(
+     symmetric_displacement = 0.5 * (
+         displacement + displacement.transpose(-1, -2)
+     )  # From https://github.com/mir-group/nequip
+-    positions = positions + torch.einsum(
+-        "be,bec->bc", positions, symmetric_displacement[batch]
+-    )
++    if num_graphs == 1:
++        positions = positions + torch.matmul(positions, symmetric_displacement[0])
++    elif num_graphs <= 32 and positions.shape[0] * num_graphs <= 500_000:
++        pos_by_graph = torch.zeros(
++            [positions.shape[0], num_graphs, 3],
++            dtype=positions.dtype,
++            device=positions.device,
++        ).scatter(
++            1,
++            batch.view(-1, 1, 1).expand(-1, 1, 3),
++            positions.unsqueeze(1),
++        )
++        positions = positions + torch.matmul(
++            pos_by_graph.reshape(-1, num_graphs * 3),
++            symmetric_displacement.reshape(num_graphs * 3, 3),
++        )
++    else:
++        positions = positions + torch.einsum(
++            "be,bec->bc", positions, symmetric_displacement[batch]
++        )
+     cell = cell.view(-1, 3, 3)
+     cell = cell + torch.matmul(cell, symmetric_displacement)
+     if num_graphs == 1:
+-        shifts = torch.einsum(
+-            "be,ec->bc",
+-            unit_shifts,
+-            cell[0],
++        shifts = torch.matmul(unit_shifts, cell[0])
++    elif (
++        not unit_shifts.requires_grad
++        and num_graphs <= 32
++        and unit_shifts.shape[0] * num_graphs <= 2_000_000
++    ):
++        edge_batch = batch[sender]
++        u_by_graph = torch.zeros(
++            [unit_shifts.shape[0], num_graphs, 3],
++            dtype=unit_shifts.dtype,
++            device=unit_shifts.device,
++        )
++        u_by_graph.scatter_(
++            1,
++            edge_batch.view(-1, 1, 1).expand(-1, 1, 3),
++            unit_shifts.unsqueeze(1),
++        )
++        shifts = torch.matmul(
++            u_by_graph.reshape(-1, num_graphs * 3),
++            cell.reshape(num_graphs * 3, 3),
+         )
+     else:
+         shifts = torch.einsum(
+diff --git a/mace/modules/wrapper_ops.py b/mace/modules/wrapper_ops.py
+index 020f613e..e7a3a8a3 100644
+--- a/mace/modules/wrapper_ops.py
++++ b/mace/modules/wrapper_ops.py
+@@ -3,16 +3,23 @@ Wrapper class for o3.Linear that optionally uses cuet.Linear
+ """
+ 
+ import dataclasses
++import os
+ import types
+-from typing import Any, List, Optional
++from typing import Any, List, Optional, Tuple
+ 
+ import torch
++import torch.nn.functional as F
+ from e3nn import o3
+ 
+ from mace.modules.symmetric_contraction import SymmetricContraction
+ from mace.tools.cg import O3_e3nn
+ from mace.tools.scatter import scatter_sum
+ 
++_DEFAULT_CUEQ_U1D_ALGOS = "1,2,4"
++_DEFAULT_CUEQ_NODE_BUCKET = 256
++_DEFAULT_CUEQ_EDGE_BUCKET = 8192
++_MIN_GHOST_NODES = 32
++
+ try:
+     import cuequivariance as cue
+     import cuequivariance_torch as cuet
+@@ -53,6 +60,10 @@ class CuEquivarianceConfig:
+             self.group = (
+                 O3_e3nn if self.group == "O3_e3nn" else getattr(cue, self.group)
+             )
++            if self.conv_fusion:
++                os.environ.setdefault(
++                    "CUEQUIVARIANCE_OPS_U1D_ALGOS", _DEFAULT_CUEQ_U1D_ALGOS
++                )
+         if not CUET_AVAILABLE:
+             self.enabled = False
+ 
+@@ -165,33 +176,159 @@ class CueqConvFusionWrapper(torch.nn.Module):
+                 "floor, so it can resolve against a cuBLAS it was not built for."
+             )
+ 
++        os.environ.setdefault(
++            "CUEQUIVARIANCE_OPS_U1D_ALGOS", _DEFAULT_CUEQ_U1D_ALGOS
++        )
+         self.conv_tp = conv_tp
+         # operands[0] is the weight operand; its size is num_segments * extent,
+         # the same product the fused implementation exposes through
+         # buffer_num_segments/operand_extent. Reading it from the descriptor keeps
+         # this independent of which backend cuequivariance selected.
+         self.weight_numel = polynomial.operands[0].size
++        self.node_bucket = int(
++            os.environ.get("MACE_CUEQ_NODE_BUCKET", str(_DEFAULT_CUEQ_NODE_BUCKET))
++        )
++        self.edge_bucket = int(
++            os.environ.get("MACE_CUEQ_EDGE_BUCKET", str(_DEFAULT_CUEQ_EDGE_BUCKET))
++        )
+ 
+     @property
+     def m(self):
+         return self.conv_tp.m
+ 
++    def _compute_bucket_dims(
++        self,
++        n_real: int,
++        e_real: int,
++        is_cuda: bool,
++    ) -> Optional[Tuple[int, int]]:
++        node_bucket = getattr(self, "node_bucket", _DEFAULT_CUEQ_NODE_BUCKET)
++        edge_bucket = getattr(self, "edge_bucket", _DEFAULT_CUEQ_EDGE_BUCKET)
++        # Strictly training-only: never bucket during eval(), MD inference, or LAMMPS/export.
++        if not (
++            self.training
++            and is_cuda
++            and node_bucket > 0
++            and edge_bucket > 0
++            and n_real > 0
++            and e_real > 0
++        ):
++            return None
++        n_bucket = (
++            (n_real + _MIN_GHOST_NODES + node_bucket - 1) // node_bucket
++        ) * node_bucket
++        e_bucket = ((e_real + edge_bucket - 1) // edge_bucket) * edge_bucket
++        return n_bucket, e_bucket
++
++    def pad_for_conv_fusion(
++        self,
++        node_feats: torch.Tensor,
++        edge_attrs: torch.Tensor,
++        edge_feats: torch.Tensor,
++        cutoff: Optional[torch.Tensor],
++        edge_index: torch.Tensor,
++    ):
++        """Bucket-pad lightweight edge_feats/cutoff/edge_attrs/node_feats/edge_index
++        BEFORE computing `tp_weights = conv_tp_weights(edge_feats)` so the large
++        `tp_weights` tensor is born directly at `[e_bucket, W]` with zero DtoD pad copy.
++        """
++        n_real = node_feats.shape[0]
++        e_real = edge_index.shape[1]
++        dims = self._compute_bucket_dims(
++            n_real=n_real,
++            e_real=e_real,
++            is_cuda=node_feats.is_cuda,
++        )
++        if dims is None:
++            return node_feats, edge_attrs, edge_feats, cutoff, edge_index, None
++
++        n_bucket, e_bucket = dims
++        pad_n = n_bucket - n_real
++        pad_e = e_bucket - e_real
++
++        node_feats_in = F.pad(node_feats, (0, 0, 0, pad_n))
++        if pad_e > 0:
++            edge_attrs_in = F.pad(edge_attrs, (0, 0, 0, pad_e))
++            edge_feats_in = F.pad(edge_feats, (0, 0, 0, pad_e))
++            cutoff_in = (
++                F.pad(cutoff, (0, 0, 0, pad_e)) if cutoff is not None else None
++            )
++            ghost_idx = n_real + (
++                torch.arange(pad_e, device=edge_index.device, dtype=edge_index.dtype)
++                % pad_n
++            )
++            edge_index_in = torch.cat(
++                (edge_index, torch.stack((ghost_idx, ghost_idx), dim=0)), dim=1
++            )
++        else:
++            edge_attrs_in = edge_attrs
++            edge_feats_in = edge_feats
++            cutoff_in = cutoff
++            edge_index_in = edge_index
++
++        return node_feats_in, edge_attrs_in, edge_feats_in, cutoff_in, edge_index_in, n_real
++
+     def forward(
+         self,
+         node_feats: torch.Tensor,
+         edge_attrs: torch.Tensor,
+         tp_weights: torch.Tensor,
+         edge_index: torch.Tensor,
++        prebucketed: bool = False,
+     ) -> torch.Tensor:
+         sender = edge_index[0]
+         receiver = edge_index[1]
+ 
+-        return self.conv_tp(
+-            [tp_weights, node_feats, edge_attrs],
+-            {1: sender},
+-            {0: node_feats},
+-            {0: receiver},
++        if prebucketed:
++            return self.conv_tp(
++                [tp_weights, node_feats, edge_attrs],
++                {1: sender},
++                {0: node_feats},
++                {0: receiver},
++            )[0]
++
++        n_real = node_feats.shape[0]
++        e_real = sender.shape[0]
++        dims = self._compute_bucket_dims(
++            n_real=n_real,
++            e_real=e_real,
++            is_cuda=node_feats.is_cuda,
++        )
++        if dims is None:
++            return self.conv_tp(
++                [tp_weights, node_feats, edge_attrs],
++                {1: sender},
++                {0: node_feats},
++                {0: receiver},
++            )[0]
++
++        # Fallback bucketing for direct callers that did not pre-bucket edge_feats.
++        n_bucket, e_bucket = dims
++        pad_n = n_bucket - n_real
++        pad_e = e_bucket - e_real
++
++        node_feats_in = F.pad(node_feats, (0, 0, 0, pad_n))
++        if pad_e > 0:
++            tp_weights_in = F.pad(tp_weights, (0, 0, 0, pad_e))
++            edge_attrs_in = F.pad(edge_attrs, (0, 0, 0, pad_e))
++            ghost_idx = n_real + (
++                torch.arange(pad_e, device=sender.device, dtype=sender.dtype) % pad_n
++            )
++            sender_in = torch.cat((sender, ghost_idx), dim=0)
++            receiver_in = torch.cat((receiver, ghost_idx), dim=0)
++        else:
++            tp_weights_in = tp_weights
++            edge_attrs_in = edge_attrs
++            sender_in = sender
++            receiver_in = receiver
++
++        out_padded = self.conv_tp(
++            [tp_weights_in, node_feats_in, edge_attrs_in],
++            {1: sender_in},
++            {0: node_feats_in},
++            {0: receiver_in},
+         )[0]
++        return out_padded[:n_real]
+ 
+ 
+ def with_cueq_conv_fusion(conv_tp: torch.nn.Module, polynomial: Any) -> torch.nn.Module:
+diff --git a/mace/tools/torch_geometric/data.py b/mace/tools/torch_geometric/data.py
+index 4e1ab308..dd250bde 100644
+--- a/mace/tools/torch_geometric/data.py
++++ b/mace/tools/torch_geometric/data.py
+@@ -294,11 +294,27 @@ class Data(object):
+         have a contiguous memory layout."""
+         return self.apply(lambda x: x.contiguous(), *keys)
+ 
+-    def to(self, device, *keys, **kwargs):
++    def to(self, device, *keys, non_blocking=None, **kwargs):
+         r"""Performs tensor dtype and/or device conversion to all attributes
+         :obj:`*keys`.
+         If :obj:`*keys` is not given, the conversion is applied to all present
+         attributes."""
++        if non_blocking is not None:
++            return self.apply(
++                lambda x: x.to(device, non_blocking=non_blocking, **kwargs), *keys
++            )
++        target_is_cuda = (
++            isinstance(device, torch.device) and device.type == "cuda"
++        ) or (isinstance(device, str) and device.startswith("cuda"))
++        if target_is_cuda:
++            return self.apply(
++                lambda x: x.to(
++                    device,
++                    non_blocking=(x.device.type == "cpu" and x.is_pinned()),
++                    **kwargs,
++                ),
++                *keys,
++            )
+         return self.apply(lambda x: x.to(device, **kwargs), *keys)
+ 
+     def cpu(self, *keys):

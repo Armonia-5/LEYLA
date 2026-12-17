@@ -1,0 +1,367 @@
+"""YAML configuration loading, V1 compatibility normalization, validation, and SLURM/env resolution."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from leyla.core.utils import to_posix_path
+
+
+class ConfigError(ValueError):
+    """Raised when configuration loading or schema validation fails."""
+
+
+V1_TO_V2_BLOCK_MAP: dict[str, str] = {
+    "step_01_conversion": "lammps_to_xyz",
+    "step_02_mace": "mace_uncertainty",
+    "step_03_soap": "soap_filter",
+    "step_04_reftraj": "cp2k_reftraj",
+    "step_05_convert": "cp2k_to_ase",
+    "step_06_finetune": "mace_training",
+}
+
+DEFAULT_CLUSTER_PROFILES: dict[str, dict[str, Any]] = {
+    "cpu_dcgp": {
+        "nodes": 1,
+        "ntasks": 1,
+        "cpus_per_task": 64,
+        "gres": "tmpfs:100g",
+        "time": "00:30:00",
+        "account": "IscrB_MET2SAF_0",
+        "partition": "dcgp_usr_prod",
+        "qos": "dcgp_qos_dbg",
+        "modules": [],
+    },
+    "gpu_boost": {
+        "nodes": 1,
+        "ntasks": 1,
+        "cpus_per_task": 8,
+        "gres": "gpu:1",
+        "time": "72:00:00",
+        "account": "IscrB_MET2SAF",
+        "partition": "boost_usr_prod",
+        "qos": "boost_qos_lprod",
+        "modules": [
+            "profile/base",
+            "gcc/12.2.0",
+            "cuda/12.6",
+            "openmpi/4.1.6--gcc--12.2.0-cuda-12.2",
+            "intel-oneapi-mkl/2024.0.0",
+        ],
+    },
+}
+
+DEFAULT_V1_BLOCK_SLURM: dict[str, dict[str, Any]] = {
+    "lammps_to_xyz": {
+        "profile": "cpu_dcgp",
+        "cpus_per_task": 112,
+        "time": "00:30:00",
+        "qos": "dcgp_qos_dbg",
+        "job_name": "lammpstoxyz",
+        "output": "screening.out",
+        "error": "screening.err",
+    },
+    "mace_uncertainty": {
+        "profile": "gpu_boost",
+        "nodes": 4,
+        "ntasks": 4,
+        "ntasks_per_node": 1,
+        "cpus_per_task": 4,
+        "time": "24:00:00",
+        "qos": "normal",
+        "job_name": "mace_calculator",
+        "output": "lammps.out",
+        "error": "lammps.err",
+    },
+    "soap_filter": {
+        "profile": "cpu_dcgp",
+        "cpus_per_task": 64,
+        "time": "00:30:00",
+        "qos": "dcgp_qos_dbg",
+        "job_name": "soap",
+        "output": "screening.out",
+        "error": "screening.err",
+    },
+    "cp2k_reftraj": {
+        "profile": "cpu_dcgp",
+        "ntasks": 112,
+        "cpus_per_task": 1,
+        "time": "48:00:00",
+        "qos": "dcgp_qos_lprod",
+        "job_name": "reftraj",
+        "output": "cp2k.out",
+        "error": "cp2k.err",
+        "mail": True,
+    },
+    "cp2k_to_ase": {
+        "profile": "cpu_dcgp",
+        "cpus_per_task": 64,
+        "time": "00:30:00",
+        "qos": "dcgp_qos_dbg",
+        "job_name": "conversion",
+        "output": "cp2k.out",
+        "error": "cp2k.err",
+    },
+    "mace_training": {
+        "profile": "gpu_boost",
+        "cpus_per_task": 8,
+        "time": "72:00:00",
+        "qos": "boost_qos_lprod",
+        "job_name": "ft_seed_{{SEED}}",
+        "output": "lammps.out",
+        "error": "lammps.err",
+    },
+}
+
+
+def _default_cluster_config() -> dict[str, Any]:
+    return {
+        "env_activate": "auto",
+        "python_bin": "auto",
+        "mace_script": "auto",
+        "nvrtc_cache_dir": "${HOME}/.cache/cueq_nvrtc",
+        "mail_user": "alemori09102000@gmail.com",
+        "mail_type": "END,FAIL",
+        "profiles": copy.deepcopy(DEFAULT_CLUSTER_PROFILES),
+    }
+
+
+def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalize either V2 or legacy V1 configuration dictionaries into V2 schema."""
+    if not isinstance(raw_cfg, dict):
+        raise ConfigError("YAML root must be a mapping/dictionary.")
+
+    cfg = copy.deepcopy(raw_cfg)
+
+    cluster = _default_cluster_config()
+    if "cluster" in cfg and isinstance(cfg["cluster"], dict):
+        user_cluster = cfg["cluster"]
+        for key, val in user_cluster.items():
+            if key == "profiles" and isinstance(val, dict):
+                merged_profiles = copy.deepcopy(DEFAULT_CLUSTER_PROFILES)
+                for p_name, p_cfg in val.items():
+                    if p_name in merged_profiles and isinstance(p_cfg, dict):
+                        merged_profiles[p_name].update(p_cfg)
+                    else:
+                        merged_profiles[p_name] = copy.deepcopy(p_cfg)
+                cluster["profiles"] = merged_profiles
+            else:
+                cluster[key] = val
+    cfg["cluster"] = cluster
+
+    blocks = copy.deepcopy(cfg.get("blocks", {}))
+    if not isinstance(blocks, dict):
+        raise ConfigError("'blocks' section must be a mapping.")
+
+    # Translate V1 step_01_* .. step_06_* keys if present
+    for v1_key, v2_name in V1_TO_V2_BLOCK_MAP.items():
+        if v1_key in cfg and isinstance(cfg[v1_key], dict):
+            v1_section = copy.deepcopy(cfg[v1_key])
+            if v2_name == "mace_training":
+                env_path = v1_section.pop("env_path", None)
+                slurm_sec = v1_section.setdefault("slurm", {})
+                if env_path and "env_activate" not in slurm_sec:
+                    slurm_sec["env_activate"] = to_posix_path(env_path.rstrip("/")) + "/activate"
+            existing = blocks.get(v2_name, {})
+            merged = {**v1_section, **existing}
+            blocks[v2_name] = merged
+
+    # Ensure default SLURM metadata is populated when omitted (e.g., V1 configs)
+    for b_name, default_slurm in DEFAULT_V1_BLOCK_SLURM.items():
+        if b_name in blocks and isinstance(blocks[b_name], dict):
+            block_slurm = blocks[b_name].setdefault("slurm", {})
+            if "profile" not in block_slurm:
+                for sk, sv in default_slurm.items():
+                    block_slurm.setdefault(sk, copy.deepcopy(sv))
+
+    # Ensure model_selection block exists with sensible defaults
+    ms_cfg = blocks.setdefault("model_selection", {})
+    ms_cfg.setdefault("log_file", "auto")
+    ms_cfg.setdefault("summary_file", "model_selection_summary.txt")
+
+    cfg["blocks"] = blocks
+    return cfg
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    """Load, normalize, and validate a LEYLA YAML configuration file."""
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Configuration file not found: {cfg_path}")
+
+    with open(cfg_path, "r", encoding="utf-8") as handle:
+        raw_cfg = yaml.safe_load(handle)
+
+    if raw_cfg is None:
+        raise ConfigError(f"Configuration file '{cfg_path}' is empty.")
+
+    cfg = normalize_config(raw_cfg)
+    validate_config(cfg)
+    return cfg
+
+
+def validate_config(cfg: dict[str, Any]) -> None:
+    """Validate structural invariants of the normalized V2 configuration."""
+    system_cfg = cfg.get("system", {})
+    if system_cfg:
+        lammps_types = system_cfg.get("lammps_types")
+        xyz_elements = system_cfg.get("xyz_elements")
+        if lammps_types is not None and xyz_elements is not None:
+            if len(lammps_types) != len(xyz_elements):
+                raise ConfigError(
+                    "system.lammps_types and system.xyz_elements must have the same length "
+                    f"(got {len(lammps_types)} vs {len(xyz_elements)})."
+                )
+
+    profiles = cfg.get("cluster", {}).get("profiles", {})
+    blocks = cfg.get("blocks", {})
+
+    for block_name, block_cfg in blocks.items():
+        if not isinstance(block_cfg, dict):
+            raise ConfigError(f"blocks.{block_name} must be a mapping.")
+        slurm_cfg = block_cfg.get("slurm", {})
+        if not isinstance(slurm_cfg, dict):
+            raise ConfigError(f"blocks.{block_name}.slurm must be a mapping.")
+        profile_name = slurm_cfg.get("profile")
+        if profile_name and profile_name not in profiles:
+            raise ConfigError(
+                f"blocks.{block_name}.slurm.profile='{profile_name}' does not exist in cluster.profiles "
+                f"(available: {', '.join(sorted(profiles))})."
+            )
+
+    mace_cfg = blocks.get("mace_training")
+    if mace_cfg and "runs" in mace_cfg:
+        runs = mace_cfg["runs"]
+        if not isinstance(runs, list) or not runs:
+            raise ConfigError("blocks.mace_training.runs must be a non-empty list.")
+        for idx, run in enumerate(runs):
+            if not isinstance(run, dict):
+                raise ConfigError(f"blocks.mace_training.runs[{idx}] must be a mapping.")
+            for required_key in ("id", "name", "seed"):
+                if required_key not in run:
+                    raise ConfigError(
+                        f"blocks.mace_training.runs[{idx}] is missing required key '{required_key}'."
+                    )
+
+
+def resolve_env_activate(
+    cluster_cfg: dict[str, Any],
+    block_slurm_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve virtual environment activate script path ('auto' -> <sys.prefix>/bin/activate)."""
+    override = (block_slurm_cfg or {}).get("env_activate")
+    value = override if override is not None else cluster_cfg.get("env_activate", "auto")
+    if str(value).strip().lower() == "auto":
+        return to_posix_path(f"{sys.prefix}/bin/activate")
+    return to_posix_path(str(value))
+
+
+def resolve_python_bin(
+    cluster_cfg: dict[str, Any],
+    block_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve Python executable path ('auto' -> sys.executable)."""
+    block_slurm = (block_cfg or {}).get("slurm", {})
+    override = block_slurm.get("python_bin") or (block_cfg or {}).get("python_bin")
+    value = override if override is not None else cluster_cfg.get("python_bin", "auto")
+    if str(value).strip().lower() == "auto":
+        return to_posix_path(sys.executable)
+    return to_posix_path(str(value))
+
+
+def resolve_mace_script(
+    cluster_cfg: dict[str, Any],
+    block_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve MACE run_train.py path ('auto' -> importlib spec or <sys.prefix>/MACE/...)."""
+    block_slurm = (block_cfg or {}).get("slurm", {})
+    override = block_slurm.get("mace_script") or (block_cfg or {}).get("mace_script")
+    value = override if override is not None else cluster_cfg.get("mace_script", "auto")
+    if str(value).strip().lower() == "auto":
+        try:
+            spec = importlib.util.find_spec("mace.cli.run_train")
+        except (ImportError, ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is not None and spec.origin:
+            return to_posix_path(spec.origin)
+        return to_posix_path(f"{sys.prefix}/MACE/mace/mace/cli/run_train.py")
+    return to_posix_path(str(value))
+
+
+def resolve_nvrtc_cache_dir(
+    cluster_cfg: dict[str, Any],
+    block_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve persistent NVRTC cache directory for cuEquivariance."""
+    block_slurm = (block_cfg or {}).get("slurm", {})
+    override = block_slurm.get("nvrtc_cache_dir") or (block_cfg or {}).get("nvrtc_cache_dir")
+    value = (
+        override
+        if override is not None
+        else cluster_cfg.get("nvrtc_cache_dir", "${HOME}/.cache/cueq_nvrtc")
+    )
+    return to_posix_path(str(value))
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def resolve_slurm_config(cfg: dict[str, Any], block_name: str) -> dict[str, Any]:
+    """Merge cluster profile defaults, block SLURM overrides, modules, and resolved env paths."""
+    cluster_cfg = cfg.get("cluster", {})
+    profiles = cluster_cfg.get("profiles", {})
+    block_cfg = cfg.get("blocks", {}).get(block_name, {})
+    block_slurm = copy.deepcopy(block_cfg.get("slurm", {}))
+
+    profile_name = block_slurm.pop("profile", None)
+    base_profile: dict[str, Any] = {}
+    if profile_name:
+        if profile_name not in profiles:
+            raise ConfigError(
+                f"Unknown SLURM profile '{profile_name}' referenced by block '{block_name}'."
+            )
+        base_profile = copy.deepcopy(profiles[profile_name])
+
+    extra_modules = list(block_slurm.pop("extra_modules", []))
+    base_modules = list(base_profile.get("modules", []))
+    if "modules" in block_slurm:
+        merged_modules = _dedupe_preserve_order(list(block_slurm.pop("modules")) + extra_modules)
+    else:
+        merged_modules = _dedupe_preserve_order(base_modules + extra_modules)
+
+    resolved: dict[str, Any] = {**base_profile, **block_slurm}
+    resolved["profile"] = profile_name
+    resolved["modules"] = merged_modules
+
+    # Mail notification resolution
+    mail_enabled = resolved.pop("mail", None)
+    if mail_enabled:
+        resolved.setdefault("mail_user", cluster_cfg.get("mail_user"))
+        resolved.setdefault("mail_type", cluster_cfg.get("mail_type"))
+    elif mail_enabled is False:
+        resolved.pop("mail_user", None)
+        resolved.pop("mail_type", None)
+
+    resolved["env_activate"] = resolve_env_activate(cluster_cfg, block_cfg.get("slurm"))
+    resolved["python_bin"] = resolve_python_bin(cluster_cfg, block_cfg)
+    resolved["mace_script"] = resolve_mace_script(cluster_cfg, block_cfg)
+    resolved["nvrtc_cache_dir"] = resolve_nvrtc_cache_dir(cluster_cfg, block_cfg)
+    return resolved
+
+
+def get_block_config(cfg: dict[str, Any], block_name: str) -> dict[str, Any]:
+    """Return the block configuration dictionary for block_name (empty dict if absent)."""
+    return copy.deepcopy(cfg.get("blocks", {}).get(block_name, {}))

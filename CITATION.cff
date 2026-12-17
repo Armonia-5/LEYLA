@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Morittu"
+    given-names: "Alessandro"
+    orcid: "https://orcid.org/0009-0009-9214-7627"
+title: "LEYLA: data-Labelling Engine, energy-Yielding, and active-Learning Automation"
+version: "1.0.3"
+date-released: 2026-10-19
+url: "https://github.com/Armonia-5/LEYLA"
+repository-code: "https://github.com/Armonia-5/LEYLA"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.23473441"

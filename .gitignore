@@ -1,0 +1,21 @@
+# Internal documentation (Italian)
+ARCHITECTURE.md
+leyla/blocks/*/README.md
+
+# Legacy V1 archive
+archive/
+
+# Python / build / test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Local / OS temporary files
+*.local.*
+.DS_Store
+Thumbs.db

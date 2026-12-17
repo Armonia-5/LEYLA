@@ -1,0 +1,256 @@
+################################################################################
+# LEYLA V2 CONFIGURATION
+# Centralized SLURM profiles + auto environment resolution + modular blocks
+################################################################################
+
+cluster:
+  env_activate: "auto"          # Resolves automatically to <sys.prefix>/bin/activate
+  python_bin: "auto"            # Resolves automatically to sys.executable
+  mace_script: "auto"           # Resolves automatically to active mace/cli/run_train.py
+  nvrtc_cache_dir: "${HOME}/.cache/cueq_nvrtc"  # On Leonardo, move to /leonardo_scratch/large/userexternal/$USER/.cache/cueq_nvrtc if $HOME quota is tight
+  mail_user: "alemori09102000@gmail.com"
+  mail_type: "END,FAIL"
+  profiles:
+    cpu_dcgp:
+      nodes: 1
+      ntasks: 1
+      cpus_per_task: 64
+      gres: "tmpfs:100g"
+      time: "00:30:00"
+      account: "IscrB_MET2SAF_0"
+      partition: "dcgp_usr_prod"
+      qos: "dcgp_qos_dbg"
+      modules: []
+    gpu_boost:
+      nodes: 1
+      ntasks: 1
+      cpus_per_task: 8
+      gres: "gpu:1"
+      time: "72:00:00"
+      account: "IscrB_MET2SAF"
+      partition: "boost_usr_prod"
+      qos: "boost_qos_lprod"
+      modules:
+        - "profile/base"
+        - "gcc/12.2.0"
+        - "cuda/12.6"
+        - "openmpi/4.1.6--gcc--12.2.0-cuda-12.2"
+        - "intel-oneapi-mkl/2024.0.0"
+
+system:
+  lammps_types: [1, 2, 3, 4, 5]
+  xyz_elements: ["Si", "O", "Al", "H", "C"]
+  expected_n_atoms: 118
+
+blocks:
+  ##############################################
+  # BLOCK 1: LAMMPS TO XYZ
+  lammps_to_xyz:
+    dirname: "01_LAMMPS_TO_XYZ"
+    input_file: "all_0.lammpstrj"
+    output_file: "traj.xyz"
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 112
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "lammpstoxyz"
+      output: "screening.out"
+      error: "screening.err"
+
+  ##############################################
+  # BLOCK 2: MACE UNCERTAINTY CALCULATOR
+  mace_uncertainty:
+    dirname: "02_MACE_CALCULATOR"
+    models:
+      - "fine_tuning_model_five_states_LEYLA_SEED_1_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_2_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_3_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_4_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_5_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_6_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_7_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_8_GPU.model"
+    model_type: "MACE"
+    input_file: "traj.xyz"
+    output_file: "traj-std.xyz"
+    out_thresh: "traj-above-thresh.xyz"
+    threshold: 0.03         # (min uncertainty)
+    threshold_max: 0.25     # (max uncertainty) Beyond this it is discarded
+    stride: 1
+    plotfile: "uncertainty_histogram.png"
+    out_data: "file_for_plot.dat"
+    out_raw: "file_for_plot_raw.dat"
+    slurm:
+      profile: "gpu_boost"
+      nodes: 4
+      ntasks: 4
+      ntasks_per_node: 1
+      cpus_per_task: 4
+      time: "24:00:00"
+      qos: "normal"
+      job_name: "mace_calculator"
+      output: "lammps.out"
+      error: "lammps.err"
+
+  ##############################################
+  # BLOCK 3: SOAP FILTERING
+  soap_filter:
+    dirname: "03_SOAP"
+    training_data_file: "all_data_leyla_test.extxyz"
+    new_data_file: "traj-above-thresh.xyz"
+    output_file: "selected_with_soap_final.extxyz"
+    progress_file: "soap_progress.txt"
+
+    # Structure Selection (ASE Index)
+    training_index: ":"
+    new_data_index: "::1"
+
+    # SOAP / Kernel Algorithm Parameters
+    zeta: 1
+    threshold: 0.9990
+
+    # SOAP Descriptor (DScribe)
+    species: ["Si", "H", "O", "Al", "C"]
+    r_cut: 5.0
+    n_max: 4
+    l_max: 4
+    average: "inner"
+    sparse: false
+
+    # Geometry and Atomic Centers
+    box_size:
+      - [13.720, 0.000, 0.000]
+      - [-6.860, 11.882, 0.000]
+      - [0.000, 0.000, 14.806]
+    centers: [53, 69, 19, 33, 99, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117]
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 64
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "soap"
+      output: "screening.out"
+      error: "screening.err"
+
+  ##############################################
+  # BLOCK 4: CP2K REFTRAJ EVALUATION
+  cp2k_reftraj:
+    dirname: "04_REFTRAJ"
+    inp_file: "intermediate_reftraj.inp"
+    traj_file: "selected_with_soap_final.xyz"
+    coord_dat: "coord.dat"
+    coord_xyz: "coord.xyz"
+    cp2k_bin: "cp2k.popt"
+    modules:
+      - "profile/chem-phys"
+      - "cp2k/2024.1--intel-oneapi-mpi--2021.10.0--intel--2021.10.0"
+    slurm:
+      profile: "cpu_dcgp"
+      ntasks: 112
+      cpus_per_task: 1
+      time: "48:00:00"
+      qos: "dcgp_qos_lprod"
+      job_name: "reftraj"
+      output: "cp2k.out"
+      error: "cp2k.err"
+      mail: true
+
+  ##############################################
+  # BLOCK 5: CP2K TO ASE CONVERSION
+  cp2k_to_ase:
+    dirname: "05_XYZ_TO_ASE"
+    final_output_name: "all_data_active_learning.extxyz"
+    cp2k_output_name: "output"
+    files_to_keep:
+      - "cha_MD-pos-1.xyz"
+      - "cha_MD-forces-frc-1.xyz"
+      - "cha_MD-1.ener"
+      - "output"
+      - "README.txt"
+      - "conversion_myjob"
+      - "cp2k.out"
+      - "cp2k.err"
+      - "leyla_config.yaml"
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 64
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "conversion"
+      output: "cp2k.out"
+      error: "cp2k.err"
+
+  ##############################################
+  # BLOCK 6: MACE FINE-TUNING
+  mace_training:
+    dirname: "06_MACE_TRAINING"
+    slurm:
+      profile: "gpu_boost"
+      cpus_per_task: 8
+      time: "72:00:00"
+      qos: "boost_qos_lprod"
+      job_name: "ft_seed_{{SEED}}"
+      output: "lammps.out"
+      error: "lammps.err"
+    common_args:
+      train_file: "all_data_leyla_AL_1.extxyz"
+      foundation_model: "mace-mpa-0-medium.model"
+      pt_train_file: "selected_configs.xyz"
+      valid_fraction: 0.05
+      weight_pt: 1.0
+      atomic_numbers: "[1,6,8,13,14]"
+      multiheads_finetuning: "True"
+      forces_key: "REF_forces"
+      energy_key: "REF_energy"
+      E0s: "{1:-12.6261396984572,6:-146.374435285905,8:-431.599590441832,13:-52.8805458973278,14:-102.424381742239}"
+      model: "MACE"
+      hidden_irreps: "256x0e"
+      num_interactions: 2
+      num_channels: 256
+      max_L: 2
+      correlation: 3
+      r_max: 7
+      enable_cueq: "True"
+      cueq_conv_fusion: "True"
+      batch_size: 10
+      ema: true
+      error_table: "PerAtomRMSE"
+      default_dtype: "float64"
+      device: "cuda"
+      amsgrad: true
+      patience: 20
+      save_cpu: true
+      max_num_epochs: 2000
+    runs:
+      - id: 1
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_1_GPU"
+        seed: 121
+      - id: 2
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_2_GPU"
+        seed: 292
+      - id: 3
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_3_GPU"
+        seed: 343
+      - id: 4
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_4_GPU"
+        seed: 455
+      - id: 5
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_5_GPU"
+        seed: 574
+      - id: 6
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_6_GPU"
+        seed: 671
+      - id: 7
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_7_GPU"
+        seed: 752
+      - id: 8
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_8_GPU"
+        seed: 833
+
+  ##############################################
+  # BLOCK 7: MODEL SELECTION
+  model_selection:
+    dirname: "MODEL"
+    log_file: "auto"              # Inherits blocks.mace_training.slurm.output (fallback: "lammps.out")
+    summary_file: "model_selection_summary.txt"

@@ -1,0 +1,197 @@
+"""CLI entry point (`leyla`) for listing blocks and running validated pipelines."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+from leyla import __version__
+from leyla.core.config import ConfigError, load_config
+from leyla.core.orchestrator import PipelineOrchestrator
+from leyla.core.registry import ContractValidationError, get_default_registry
+from leyla.core.utils import find_file, log, print_banner
+
+
+def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--from",
+        dest="from_block",
+        type=str,
+        default=None,
+        help="Starting block name in the main pipeline",
+    )
+    parser.add_argument(
+        "--to",
+        dest="to_block",
+        type=str,
+        default=None,
+        help="Ending block name in the main pipeline",
+    )
+    parser.add_argument(
+        "--blocks",
+        nargs="+",
+        type=str,
+        default=None,
+        help="Explicit ordered list of block names to execute",
+    )
+    parser.add_argument(
+        "--start",
+        type=int,
+        default=None,
+        choices=range(1, 8),
+        help="Legacy 1-based starting step (1-7)",
+    )
+    parser.add_argument(
+        "--end",
+        type=int,
+        default=None,
+        choices=range(1, 8),
+        help="Legacy 1-based ending step (1-7)",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="leyla_config.yaml",
+        help="Path to YAML configuration file",
+    )
+    parser.add_argument(
+        "--root",
+        type=str,
+        default=".",
+        help="Working root directory where step folders are created (default: current directory)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate contracts/configs and render inputs & SLURM scripts without submitting jobs",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="leyla",
+        description="LEYLA V2: Modular Active-Learning Pipeline Orchestrator",
+    )
+    parser.add_argument("--version", action="version", version=f"leyla {__version__}")
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser(
+        "list",
+        help="List all registered main and transversal blocks with I/O contracts",
+    )
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Validate contracts and run a contiguous range or explicit list of blocks",
+    )
+    _add_run_arguments(run_parser)
+
+    return parser
+
+
+def handle_list() -> int:
+    registry = get_default_registry()
+    main_blocks = registry.list_blocks(category="main")
+    transversal_blocks = registry.list_blocks(category="transversal")
+
+    print("MAIN PIPELINE BLOCKS:")
+    for idx, blk in enumerate(main_blocks, start=1):
+        req = ", ".join(blk.requires) if blk.requires else "-"
+        prod = ", ".join(blk.produces) if blk.produces else "-"
+        print(
+            f"  {idx}. {blk.name:<18} [{blk.default_dirname:<18}] "
+            f"in=({req}) -> out=({prod})"
+        )
+        print(f"     {blk.description}")
+
+    print("\nTRANSVERSAL BLOCKS:")
+    if not transversal_blocks:
+        print("  (none registered in v2.0.0-alpha.1)")
+    else:
+        for blk in transversal_blocks:
+            req = ", ".join(blk.requires) if blk.requires else "-"
+            prod = ", ".join(blk.produces) if blk.produces else "-"
+            print(f"  - {blk.name:<18} [{blk.default_dirname:<18}] in=({req}) -> out=({prod})")
+            print(f"    {blk.description}")
+    return 0
+
+
+def handle_run(args: argparse.Namespace) -> int:
+    print_banner()
+    registry = get_default_registry()
+
+    root_dir = Path(args.root).resolve()
+    src_dir = Path(__file__).resolve().parents[1]
+    config_path = find_file(args.config, root_dir, src_dir)
+
+    if not config_path.exists():
+        log(f"Configuration file '{config_path}' not found!", "ERROR")
+        return 1
+
+    try:
+        cfg = load_config(config_path)
+    except (ConfigError, FileNotFoundError) as exc:
+        log(str(exc), "ERROR")
+        return 1
+
+    try:
+        if args.blocks:
+            if args.from_block or args.to_block or args.start is not None or args.end is not None:
+                log("Cannot combine --blocks with --from/--to or --start/--end.", "ERROR")
+                return 2
+            block_names = list(args.blocks)
+        elif args.start is not None or args.end is not None:
+            if args.from_block or args.to_block:
+                log("Cannot combine --start/--end with --from/--to.", "ERROR")
+                return 2
+            start_idx = args.start if args.start is not None else 1
+            end_idx = args.end if args.end is not None else len(registry.main_pipeline_names())
+            block_names = registry.resolve_legacy_range(start_idx, end_idx)
+        else:
+            block_names = registry.resolve_range(args.from_block, args.to_block)
+
+        log(
+            f"Starting LEYLA Orchestrator ({'DRY-RUN' if args.dry_run else 'LIVE'}) "
+            f"for blocks: {' -> '.join(block_names)}"
+        )
+
+        orchestrator = PipelineOrchestrator(
+            registry=registry,
+            config=cfg,
+            root_dir=root_dir,
+            config_path=config_path,
+            src_dir=src_dir,
+            dry_run=args.dry_run,
+        )
+        orchestrator.run(block_names)
+    except (ContractValidationError, ConfigError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        log(str(exc), "ERROR")
+        return 1
+
+    log("=== LEYLA PIPELINE EXECUTION COMPLETED SUCCESSFULLY ===")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Backward compatibility: `leyla --start 1 --end 6 --config ...` without `run` subcommand
+    if raw_argv and raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help", "--version"):
+        raw_argv = ["run"] + raw_argv
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.command == "list":
+        return handle_list()
+    if args.command == "run":
+        return handle_run(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
