@@ -153,12 +153,62 @@ DEFAULT_SOAP_FILTER_DEFAULTS: dict[str, Any] = {
     "verbose_kernels": False,
 }
 
+DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
+    "dirname": "MAE_EVAL",
+    "test_set": {
+        "mode": "existing",
+        "existing_path": "05_XYZ_TO_ASE/all_data_active_learning.extxyz",
+        "source_traj": "01_LAMMPS_TO_XYZ/traj.xyz",
+        "n_structures": 50,
+        "exclude_files": [
+            "03_SOAP/selected_with_soap_final.extxyz",
+            "05_XYZ_TO_ASE/all_data_active_learning.extxyz",
+        ],
+        "seed": 42,
+        "cp2k_inp": "intermediate_reftraj.inp",
+        "outlier_filter": {"enabled": False},
+    },
+    "models": [
+        {
+            "label": "selected_model",
+            "path": "auto",
+            "head": None,
+        }
+    ],
+    "eval_args": {
+        "default_dtype": "float64",
+        "device": "cuda",
+        "batch_size": 10,
+        "enable_cueq": False,
+        "eval_energy": True,
+        "compute_stress": False,
+    },
+    "analysis": {
+        "energy_alignment": "mean_shift",
+        "n_worst": 10,
+        "summary_file": "errors_summary.txt",
+        "worst_file": "worst_structures.extxyz",
+        "per_frame_file": "per_frame_errors.dat",
+        "qbc_file": "qbc_calibration.dat",
+        "qbc_plot": "qbc_calibration.png",
+        "plot": True,
+    },
+    "slurm": {
+        "profile": "gpu_boost",
+        "time": "02:00:00",
+        "job_name": "leyla_mae_eval",
+        "output": "mae_eval.out",
+        "error": "mae_eval.err",
+    },
+}
+
 
 def _default_cluster_config() -> dict[str, Any]:
     return {
         "env_activate": "auto",
         "python_bin": "auto",
         "mace_script": "auto",
+        "mace_eval_script": "auto",
         "nvrtc_cache_dir": "${HOME}/.cache/cueq_nvrtc",
         "mail_user": "alemori09102000@gmail.com",
         "mail_type": "END,FAIL",
@@ -238,6 +288,27 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     ms_cfg = blocks.setdefault("model_selection", {})
     ms_cfg.setdefault("log_file", "auto")
     ms_cfg.setdefault("summary_file", "model_selection_summary.txt")
+
+    # Merge Spec 5 mae_eval nested defaults when mae_eval is configured
+    if "mae_eval" in blocks and isinstance(blocks["mae_eval"], dict):
+        user_mae = blocks["mae_eval"]
+        merged_mae = copy.deepcopy(DEFAULT_MAE_EVAL_CONFIG)
+        for key, val in user_mae.items():
+            if key in ("test_set", "eval_args", "analysis", "slurm"):
+                if not isinstance(val, dict):
+                    raise ConfigError(f"blocks.mae_eval.{key} must be a mapping.")
+                merged_sub = copy.deepcopy(merged_mae[key])
+                for sk, sv in val.items():
+                    if key == "test_set" and sk == "outlier_filter" and isinstance(sv, dict):
+                        of_base = copy.deepcopy(merged_sub.get("outlier_filter", {}))
+                        of_base.update(sv)
+                        merged_sub["outlier_filter"] = of_base
+                    else:
+                        merged_sub[sk] = copy.deepcopy(sv)
+                merged_mae[key] = merged_sub
+            else:
+                merged_mae[key] = copy.deepcopy(val)
+        blocks["mae_eval"] = merged_mae
 
     cfg["blocks"] = blocks
     return cfg
@@ -422,6 +493,66 @@ def validate_config(cfg: dict[str, Any]) -> None:
                         f"blocks.mace_training.runs[{idx}] is missing required key '{required_key}'."
                     )
 
+    mae_cfg = blocks.get("mae_eval")
+    if mae_cfg:
+        ts_cfg = mae_cfg.get("test_set", {})
+        if not isinstance(ts_cfg, dict):
+            raise ConfigError("blocks.mae_eval.test_set must be a mapping.")
+        ts_mode = str(ts_cfg.get("mode", "existing")).strip()
+        if ts_mode not in ("existing", "generate_test_set"):
+            raise ConfigError(
+                f"blocks.mae_eval.test_set.mode='{ts_mode}' is invalid "
+                "(expected 'existing' or 'generate_test_set')."
+            )
+        if ts_mode == "generate_test_set":
+            n_struct = ts_cfg.get("n_structures")
+            if isinstance(n_struct, bool) or not isinstance(n_struct, int) or n_struct <= 0:
+                raise ConfigError(
+                    f"blocks.mae_eval.test_set.n_structures={n_struct!r} must be a positive integer."
+                )
+        models = mae_cfg.get("models")
+        if not isinstance(models, list) or not models:
+            raise ConfigError("blocks.mae_eval.models must be a non-empty list.")
+        for idx, entry in enumerate(models):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"blocks.mae_eval.models[{idx}] must be a mapping.")
+            for req in ("label", "path"):
+                val = entry.get(req)
+                if not isinstance(val, str) or not val.strip():
+                    raise ConfigError(
+                        f"blocks.mae_eval.models[{idx}].{req} must be a non-empty string."
+                    )
+
+        eval_args = mae_cfg.get("eval_args", {})
+        if not isinstance(eval_args, dict):
+            raise ConfigError("blocks.mae_eval.eval_args must be a mapping.")
+        ev_dtype = str(eval_args.get("default_dtype", "float64")).strip()
+        if ev_dtype not in ("float64", "float32"):
+            raise ConfigError(
+                f"blocks.mae_eval.eval_args.default_dtype='{ev_dtype}' is invalid "
+                "(expected 'float64' or 'float32')."
+            )
+        ev_bs = eval_args.get("batch_size", 10)
+        if isinstance(ev_bs, bool) or not isinstance(ev_bs, int) or ev_bs <= 0:
+            raise ConfigError(
+                f"blocks.mae_eval.eval_args.batch_size={ev_bs!r} must be a positive integer."
+            )
+
+        analysis_cfg = mae_cfg.get("analysis", {})
+        if not isinstance(analysis_cfg, dict):
+            raise ConfigError("blocks.mae_eval.analysis must be a mapping.")
+        align = str(analysis_cfg.get("energy_alignment", "mean_shift")).strip()
+        if align not in ("mean_shift", "none"):
+            raise ConfigError(
+                f"blocks.mae_eval.analysis.energy_alignment='{align}' is invalid "
+                "(expected 'mean_shift' or 'none')."
+            )
+        n_worst = analysis_cfg.get("n_worst", 10)
+        if isinstance(n_worst, bool) or not isinstance(n_worst, int) or n_worst < 0:
+            raise ConfigError(
+                f"blocks.mae_eval.analysis.n_worst={n_worst!r} must be a non-negative integer."
+            )
+
 
 def resolve_env_activate(
     cluster_cfg: dict[str, Any],
@@ -464,6 +595,25 @@ def resolve_mace_script(
         if spec is not None and spec.origin:
             return to_posix_path(spec.origin)
         return to_posix_path(f"{sys.prefix}/MACE/mace/mace/cli/run_train.py")
+    return to_posix_path(str(value))
+
+
+def resolve_mace_eval_script(
+    cluster_cfg: dict[str, Any],
+    block_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve MACE eval_configs.py path ('auto' -> importlib spec or <sys.prefix>/MACE/...)."""
+    block_slurm = (block_cfg or {}).get("slurm", {})
+    override = block_slurm.get("mace_eval_script") or (block_cfg or {}).get("mace_eval_script")
+    value = override if override is not None else cluster_cfg.get("mace_eval_script", "auto")
+    if str(value).strip().lower() == "auto":
+        try:
+            spec = importlib.util.find_spec("mace.cli.eval_configs")
+        except (ImportError, ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is not None and spec.origin:
+            return to_posix_path(spec.origin)
+        return to_posix_path(f"{sys.prefix}/MACE/mace/mace/cli/eval_configs.py")
     return to_posix_path(str(value))
 
 
@@ -531,6 +681,7 @@ def resolve_slurm_config(cfg: dict[str, Any], block_name: str) -> dict[str, Any]
     resolved["env_activate"] = resolve_env_activate(cluster_cfg, block_cfg.get("slurm"))
     resolved["python_bin"] = resolve_python_bin(cluster_cfg, block_cfg)
     resolved["mace_script"] = resolve_mace_script(cluster_cfg, block_cfg)
+    resolved["mace_eval_script"] = resolve_mace_eval_script(cluster_cfg, block_cfg)
     resolved["nvrtc_cache_dir"] = resolve_nvrtc_cache_dir(cluster_cfg, block_cfg)
     return resolved
 

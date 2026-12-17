@@ -11,6 +11,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "V1_TO_V2_BLOCK_MAP": ("leyla.core.config", "V1_TO_V2_BLOCK_MAP"),
     "load_config": ("leyla.core.config", "load_config"),
     "resolve_env_activate": ("leyla.core.config", "resolve_env_activate"),
+    "resolve_mace_eval_script": ("leyla.core.config", "resolve_mace_eval_script"),
     "resolve_mace_script": ("leyla.core.config", "resolve_mace_script"),
     "resolve_nvrtc_cache_dir": ("leyla.core.config", "resolve_nvrtc_cache_dir"),
     "resolve_python_bin": ("leyla.core.config", "resolve_python_bin"),

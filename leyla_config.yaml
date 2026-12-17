@@ -7,6 +7,7 @@ cluster:
   env_activate: "auto"          # Resolves automatically to <sys.prefix>/bin/activate
   python_bin: "auto"            # Resolves automatically to sys.executable
   mace_script: "auto"           # Resolves automatically to active mace/cli/run_train.py
+  mace_eval_script: "auto"      # Resolves automatically to active mace/cli/eval_configs.py
   nvrtc_cache_dir: "${HOME}/.cache/cueq_nvrtc"  # On Leonardo, move to /leonardo_scratch/large/userexternal/$USER/.cache/cueq_nvrtc if $HOME quota is tight
   mail_user: "alemori09102000@gmail.com"
   mail_type: "END,FAIL"
@@ -287,3 +288,49 @@ blocks:
     dirname: "MODEL"
     log_file: "auto"              # Inherits blocks.mace_training.slurm.output (fallback: "lammps.out")
     summary_file: "model_selection_summary.txt"
+
+  ##############################################
+  # TRANSVERSAL BLOCK: MAE / RMSE EVALUATION (Spec 5)
+  mae_eval:
+    dirname: "MAE_EVAL"
+    test_set:
+      mode: "existing"            # "existing" | "generate_test_set"
+      existing_path: "05_XYZ_TO_ASE/all_data_active_learning.extxyz"
+      source_traj: "01_LAMMPS_TO_XYZ/traj.xyz"
+      n_structures: 50
+      exclude_files:
+        - "03_SOAP/selected_with_soap_final.extxyz"
+        - "05_XYZ_TO_ASE/all_data_active_learning.extxyz"
+      seed: 42
+      cp2k_inp: "intermediate_reftraj.inp"
+      outlier_filter:
+        enabled: false
+    models:
+      - label: "selected_model"
+        path: "auto"              # Resolves automatically from MODEL/*.model or explicit path
+        head: null
+      # - label: "foundation_mpa0"
+      #   path: "/path/to/mace-mpa-0-medium.model"
+      #   head: "mpa_0"           # Optional multi-head key (passed as --head only if set)
+    eval_args:
+      default_dtype: "float64"
+      device: "cuda"
+      batch_size: 10
+      enable_cueq: false          # Set true only if tested on your Leonardo MACE/cuEq stack
+      eval_energy: true           # Set false for pure zero-shot models with incompatible E0s
+      compute_stress: false
+    analysis:
+      energy_alignment: "mean_shift"  # "mean_shift" (remove constant DFT/MACE offset) | "none"
+      n_worst: 10
+      summary_file: "errors_summary.txt"
+      worst_file: "worst_structures.extxyz"
+      per_frame_file: "per_frame_errors.dat"
+      qbc_file: "qbc_calibration.dat"
+      qbc_plot: "qbc_calibration.png"
+      plot: true
+    slurm:
+      profile: "gpu_boost"
+      time: "02:00:00"
+      job_name: "leyla_mae_eval"
+      output: "mae_eval.out"
+      error: "mae_eval.err"

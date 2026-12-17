@@ -167,6 +167,7 @@ def get_default_registry() -> BlockRegistry:
     from leyla.blocks.lammps_to_xyz.block import LammpsToXyzBlock
     from leyla.blocks.mace_training.block import MaceTrainingBlock
     from leyla.blocks.mace_uncertainty.block import MaceUncertaintyBlock
+    from leyla.blocks.mae_eval.block import MaeEvalBlock
     from leyla.blocks.model_selection.block import ModelSelectionBlock
     from leyla.blocks.soap_filter.block import SoapFilterBlock
 
@@ -178,4 +179,5 @@ def get_default_registry() -> BlockRegistry:
     registry.register(Cp2kToAseBlock)
     registry.register(MaceTrainingBlock)
     registry.register(ModelSelectionBlock)
+    registry.register(MaeEvalBlock)
     return registry
