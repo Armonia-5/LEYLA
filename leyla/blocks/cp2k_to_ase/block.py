@@ -4,10 +4,70 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Iterable
 
 from leyla.blocks.base import BaseBlock, BlockContext, BlockResult
 from leyla.core.slurm import render_slurm_script, write_slurm_script
-from leyla.core.utils import ensure_dir, log, stage_file
+from leyla.core.utils import ensure_dir, log, natural_sort_key, safe_symlink
+
+
+def is_needed_cp2k_file(
+    filename: str,
+    cp2k_output_name: str = "output",
+    files_to_keep: set[str] | None = None,
+) -> bool:
+    """Return True if a CP2K directory file is required for cp2k_to_ase conversion/NPT."""
+    if filename == "leyla_config.yaml":
+        return False
+    if filename.endswith(".ener"):
+        return True
+    if filename.endswith("-pos-1.xyz"):
+        return True
+    if "forces" in filename and filename.endswith(".xyz"):
+        return True
+    if filename.endswith(".stress"):
+        return True
+    if filename == cp2k_output_name:
+        return True
+    if filename.endswith(".inp"):
+        return True
+    if files_to_keep and filename in files_to_keep:
+        return True
+    return False
+
+
+def stage_cp2k_directory_selective(
+    src_dir: Path,
+    dst_dir: Path,
+    cp2k_output_name: str = "output",
+    files_to_keep: Iterable[str] = (),
+) -> list[Path]:
+    """Selectively link only essential CP2K files from src_dir (read-only) into dst_dir."""
+    keep_set = set(files_to_keep)
+    ensure_dir(dst_dir)
+    staged: list[Path] = []
+
+    def _link_dir_files(s_dir: Path, d_dir: Path) -> None:
+        ensure_dir(d_dir)
+        for entry in sorted(os.listdir(s_dir)):
+            src_file = s_dir / entry
+            if src_file.is_file() and is_needed_cp2k_file(
+                entry, cp2k_output_name=cp2k_output_name, files_to_keep=keep_set
+            ):
+                dst_file = d_dir / entry
+                safe_symlink(src_file, dst_file)
+                staged.append(dst_file)
+
+    _link_dir_files(src_dir, dst_dir)
+
+    run_dirs = sorted(
+        [d for d in os.listdir(src_dir) if (src_dir / d).is_dir() and d.startswith("run_")],
+        key=natural_sort_key,
+    )
+    for run_name in run_dirs:
+        _link_dir_files(src_dir / run_name, dst_dir / run_name)
+
+    return staged
 
 
 class Cp2kToAseBlock(BaseBlock):
@@ -40,14 +100,25 @@ class Cp2kToAseBlock(BaseBlock):
         work_dir = ensure_dir(ctx.work_dir)
 
         cp2k_dir = self._resolve_cp2k_dir(ctx)
+        cp2k_output_name = str(blk_cfg.get("cp2k_output_name", "output"))
+        files_to_keep = blk_cfg.get("files_to_keep", [])
+
         if cp2k_dir.exists():
-            for item in os.listdir(cp2k_dir):
-                stage_file(cp2k_dir / item, work_dir / item)
+            stage_cp2k_directory_selective(
+                src_dir=cp2k_dir,
+                dst_dir=work_dir,
+                cp2k_output_name=cp2k_output_name,
+                files_to_keep=files_to_keep,
+            )
         elif ctx.dry_run:
             log(f"[DRY-RUN] [WARNING] CP2K output directory not found: {cp2k_dir}", "WARNING")
         else:
             raise FileNotFoundError(f"CP2K output directory not found: {cp2k_dir}")
 
+        # Ensure leyla_config.yaml is a local file (never write through a symlink)
+        cfg_dst = work_dir / "leyla_config.yaml"
+        if cfg_dst.is_symlink():
+            cfg_dst.unlink()
         self.write_normalized_config_snapshot(ctx, work_dir)
 
         script_name = "conversion_myjob.sh"

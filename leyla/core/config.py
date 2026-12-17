@@ -120,6 +120,22 @@ DEFAULT_V1_BLOCK_SLURM: dict[str, dict[str, Any]] = {
 }
 
 
+DEFAULT_OUTLIER_FILTER_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "method": "mad",
+    "k": 3.0,
+    "energy_mode": "energy_per_atom",
+    "e0s_source": "auto",
+    "max_force_threshold": None,
+    "rejected_file": "rejected_outliers.extxyz",
+    "summary_file": "outlier_filter_summary.txt",
+    "energy_plot": "outlier_energy_dist.png",
+    "energy_data": "outlier_energy_data.dat",
+    "force_plot": "outlier_force_dist.png",
+    "force_data": "outlier_force_data.dat",
+}
+
+
 def _default_cluster_config() -> dict[str, Any]:
     return {
         "env_activate": "auto",
@@ -180,6 +196,16 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
                 for sk, sv in default_slurm.items():
                     block_slurm.setdefault(sk, copy.deepcopy(sv))
 
+    # Ensure cp2k_to_ase outlier_filter defaults are populated (disabled by default for V1 parity)
+    if "cp2k_to_ase" in blocks and isinstance(blocks["cp2k_to_ase"], dict):
+        of_cfg = blocks["cp2k_to_ase"].get("outlier_filter")
+        merged_of = copy.deepcopy(DEFAULT_OUTLIER_FILTER_CONFIG)
+        if isinstance(of_cfg, dict):
+            merged_of.update(of_cfg)
+        elif of_cfg is not None:
+            raise ConfigError("blocks.cp2k_to_ase.outlier_filter must be a mapping.")
+        blocks["cp2k_to_ase"]["outlier_filter"] = merged_of
+
     # Ensure model_selection block exists with sensible defaults
     ms_cfg = blocks.setdefault("model_selection", {})
     ms_cfg.setdefault("log_file", "auto")
@@ -233,6 +259,39 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(
                 f"blocks.{block_name}.slurm.profile='{profile_name}' does not exist in cluster.profiles "
                 f"(available: {', '.join(sorted(profiles))})."
+            )
+
+    cp2k_to_ase_cfg = blocks.get("cp2k_to_ase")
+    if cp2k_to_ase_cfg and "outlier_filter" in cp2k_to_ase_cfg:
+        of_cfg = cp2k_to_ase_cfg["outlier_filter"]
+        if not isinstance(of_cfg, dict):
+            raise ConfigError("blocks.cp2k_to_ase.outlier_filter must be a mapping.")
+        method = str(of_cfg.get("method", "mad")).lower()
+        if method not in ("mad", "std"):
+            raise ConfigError(
+                f"blocks.cp2k_to_ase.outlier_filter.method='{method}' is invalid "
+                "(expected 'mad' or 'std')."
+            )
+        k_val = of_cfg.get("k", 3.0)
+        if isinstance(k_val, bool) or not isinstance(k_val, (int, float)) or float(k_val) <= 0:
+            raise ConfigError(
+                f"blocks.cp2k_to_ase.outlier_filter.k={k_val!r} must be a positive number."
+            )
+        energy_mode = str(of_cfg.get("energy_mode", "energy_per_atom"))
+        if energy_mode not in ("energy_per_atom", "formation_energy_per_atom"):
+            raise ConfigError(
+                f"blocks.cp2k_to_ase.outlier_filter.energy_mode='{energy_mode}' is invalid "
+                "(expected 'energy_per_atom' or 'formation_energy_per_atom')."
+            )
+        max_force = of_cfg.get("max_force_threshold")
+        if max_force is not None and (
+            isinstance(max_force, bool)
+            or not isinstance(max_force, (int, float))
+            or float(max_force) <= 0
+        ):
+            raise ConfigError(
+                f"blocks.cp2k_to_ase.outlier_filter.max_force_threshold={max_force!r} "
+                "must be null or a positive number."
             )
 
     mace_cfg = blocks.get("mace_training")

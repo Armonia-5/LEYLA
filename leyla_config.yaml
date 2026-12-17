@@ -172,6 +172,23 @@ blocks:
       - "cp2k.out"
       - "cp2k.err"
       - "leyla_config.yaml"
+    outlier_filter:
+      enabled: false                    # Set true to filter energetic/force outliers post-merge (false = 100% V1 parity)
+      # "mad" (robust: median +/- k*1.4826*MAD, immune to extreme outlier masking; falls back to std if MAD==0)
+      # "std" (classic: mean +/- k*sigma)
+      method: "mad"
+      k: 3.0                            # Threshold multiplier (e.g., 3.0, 3.5, 4.0)
+      # "energy_per_atom" (E/N in eV/atom; invariant when atom count N is constant)
+      # "formation_energy_per_atom" ((E - sum E0)/N; required when frames have varying stoichiometry/N)
+      energy_mode: "energy_per_atom"
+      e0s_source: "auto"                # "auto" inherits blocks.mace_training.common_args.E0s, or explicit {Z: E0_eV} dict
+      max_force_threshold: null         # Optional physical force cap max ||F_i|| [eV/A] (e.g. 25.0); null = disabled
+      rejected_file: "rejected_outliers.extxyz"
+      summary_file: "outlier_filter_summary.txt"
+      energy_plot: "outlier_energy_dist.png"
+      energy_data: "outlier_energy_data.dat"
+      force_plot: "outlier_force_dist.png"
+      force_data: "outlier_force_data.dat"
     slurm:
       profile: "cpu_dcgp"
       cpus_per_task: 64

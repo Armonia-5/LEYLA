@@ -7,8 +7,9 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
+from leyla.blocks.cp2k_to_ase.outlier_filter import run_outlier_filter
 from leyla.core.config import load_config
 from leyla.core.utils import natural_sort_key
 
@@ -64,16 +65,34 @@ def check_cp2k_outputs(
 
 
 def rename_extxyz_properties(filepath: str | Path) -> None:
-    """Replace whole-word `forces` -> `REF_forces` and `energy` -> `REF_energy` in extxyz."""
+    """Rename extxyz header keys (`forces`->`REF_forces`, `energy`->`REF_energy`, `stress`->`REF_stress`, `virial`->`REF_virial`)."""
     fpath = Path(filepath)
     temp_filepath = fpath.with_name(fpath.name + ".tmp")
     with open(fpath, "r", encoding="utf-8") as infile, open(
         temp_filepath, "w", encoding="utf-8", newline="\n"
     ) as outfile:
-        for line in infile:
-            new_line = re.sub(r"\bforces\b", "REF_forces", line)
-            new_line = re.sub(r"\benergy\b", "REF_energy", new_line)
-            outfile.write(new_line)
+        while True:
+            n_line = infile.readline()
+            if not n_line:
+                break
+            outfile.write(n_line)
+            n_str = n_line.strip()
+            if not n_str.isdigit():
+                continue
+            n_atoms = int(n_str)
+            header = infile.readline()
+            if not header:
+                break
+            new_header = re.sub(r"(?<![A-Za-z0-9_])forces(?=[=:])", "REF_forces", header)
+            new_header = re.sub(r"(?<![A-Za-z0-9_])energy(?=[=:])", "REF_energy", new_header)
+            new_header = re.sub(r"(?<![A-Za-z0-9_])stress(?=[=:])", "REF_stress", new_header)
+            new_header = re.sub(r"(?<![A-Za-z0-9_])virial(?=[=:])", "REF_virial", new_header)
+            outfile.write(new_header)
+            for _ in range(n_atoms):
+                atom_line = infile.readline()
+                if not atom_line:
+                    break
+                outfile.write(atom_line)
     os.replace(temp_filepath, fpath)
 
 
@@ -81,14 +100,19 @@ def _cleanup_directory(
     dpath: Path,
     files_to_keep: set[str],
     extra_keep: set[str],
+    cp2k_output_name: str = "output",
 ) -> None:
-    """Remove unnecessary auxiliary files while preserving CP2K outputs, scripts, and configs."""
+    """Remove unnecessary local auxiliary files while never modifying symlinks or CP2K outputs."""
     for item in os.listdir(dpath):
         full_path = dpath / item
+        if full_path.is_symlink():
+            continue
         if full_path.is_file():
             is_cp2k_data = (
                 item.endswith(".ener")
                 or item.endswith(".xyz")
+                or item.endswith(".stress")
+                or item == cp2k_output_name
                 or item == "output"
                 or item.startswith("cp2k.")
             )
@@ -107,6 +131,8 @@ def process_cp2k_directories(
     inp_file: str | None = None,
     config_filename: str = "leyla_config.yaml",
     converter: Callable[[Path, str], Path] | None = None,
+    outlier_filter_cfg: dict[str, Any] | None = None,
+    fallback_e0s: Any = None,
 ) -> Path:
     """Convert root and run_* CP2K subdirectories in natural order and merge into final_output_name."""
     wdir = Path(work_dir)
@@ -151,7 +177,7 @@ def process_cp2k_directories(
             continue
 
         print("    Cleaning up unnecessary files...")
-        _cleanup_directory(dpath, keep_set, extra_keep)
+        _cleanup_directory(dpath, keep_set, extra_keep, cp2k_output_name=cp2k_output_name)
 
         print("    Executing conversion script...")
         try:
@@ -207,6 +233,16 @@ def process_cp2k_directories(
                 print(f"    Error removing {cp_path}: {exc}")
 
     print("---------------------------------------------------")
+    if outlier_filter_cfg and outlier_filter_cfg.get("enabled"):
+        print("Running optional outlier filter on merged dataset...")
+        run_outlier_filter(
+            extxyz_path=final_output_path,
+            work_dir=wdir,
+            filter_cfg=outlier_filter_cfg,
+            fallback_e0s=fallback_e0s,
+        )
+        print("---------------------------------------------------")
+
     print("Process completed successfully!")
     return final_output_path
 
@@ -225,6 +261,12 @@ def main(argv: list[str] | None = None) -> None:
     blk_cfg = cfg["blocks"]["cp2k_to_ase"]
     reftraj_cfg = cfg["blocks"].get("cp2k_reftraj", {})
     inp_file = blk_cfg.get("inp_file") or reftraj_cfg.get("inp_file")
+    fallback_e0s = (
+        cfg.get("blocks", {})
+        .get("mace_training", {})
+        .get("common_args", {})
+        .get("E0s")
+    )
 
     process_cp2k_directories(
         work_dir=".",
@@ -233,6 +275,8 @@ def main(argv: list[str] | None = None) -> None:
         cp2k_output_name=blk_cfg.get("cp2k_output_name", "output"),
         inp_file=inp_file,
         config_filename=os.path.basename(args.config),
+        outlier_filter_cfg=blk_cfg.get("outlier_filter"),
+        fallback_e0s=fallback_e0s,
     )
 
 

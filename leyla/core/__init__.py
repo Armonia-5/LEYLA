@@ -1,51 +1,38 @@
 """Core infrastructure for configuration, SLURM rendering, registry, and orchestration."""
 
-from leyla.core.config import (
-    ConfigError,
-    DEFAULT_CLUSTER_PROFILES,
-    V1_TO_V2_BLOCK_MAP,
-    load_config,
-    resolve_env_activate,
-    resolve_mace_script,
-    resolve_nvrtc_cache_dir,
-    resolve_python_bin,
-    resolve_slurm_config,
-    validate_config,
-)
-from leyla.core.orchestrator import PipelineOrchestrator
-from leyla.core.registry import (
-    BlockRegistry,
-    ContractValidationError,
-    MAIN_PIPELINE_ORDER,
-    get_default_registry,
-)
-from leyla.core.slurm import (
-    SlurmRunner,
-    render_module_loads,
-    render_sbatch_headers,
-    render_slurm_script,
-    write_slurm_script,
-)
+from __future__ import annotations
 
-__all__ = [
-    "BlockRegistry",
-    "ConfigError",
-    "ContractValidationError",
-    "DEFAULT_CLUSTER_PROFILES",
-    "MAIN_PIPELINE_ORDER",
-    "PipelineOrchestrator",
-    "SlurmRunner",
-    "V1_TO_V2_BLOCK_MAP",
-    "get_default_registry",
-    "load_config",
-    "render_module_loads",
-    "render_sbatch_headers",
-    "render_slurm_script",
-    "resolve_env_activate",
-    "resolve_mace_script",
-    "resolve_nvrtc_cache_dir",
-    "resolve_python_bin",
-    "resolve_slurm_config",
-    "validate_config",
-    "write_slurm_script",
-]
+from importlib import import_module
+from typing import Any
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "ConfigError": ("leyla.core.config", "ConfigError"),
+    "DEFAULT_CLUSTER_PROFILES": ("leyla.core.config", "DEFAULT_CLUSTER_PROFILES"),
+    "V1_TO_V2_BLOCK_MAP": ("leyla.core.config", "V1_TO_V2_BLOCK_MAP"),
+    "load_config": ("leyla.core.config", "load_config"),
+    "resolve_env_activate": ("leyla.core.config", "resolve_env_activate"),
+    "resolve_mace_script": ("leyla.core.config", "resolve_mace_script"),
+    "resolve_nvrtc_cache_dir": ("leyla.core.config", "resolve_nvrtc_cache_dir"),
+    "resolve_python_bin": ("leyla.core.config", "resolve_python_bin"),
+    "resolve_slurm_config": ("leyla.core.config", "resolve_slurm_config"),
+    "validate_config": ("leyla.core.config", "validate_config"),
+    "PipelineOrchestrator": ("leyla.core.orchestrator", "PipelineOrchestrator"),
+    "BlockRegistry": ("leyla.core.registry", "BlockRegistry"),
+    "ContractValidationError": ("leyla.core.registry", "ContractValidationError"),
+    "MAIN_PIPELINE_ORDER": ("leyla.core.registry", "MAIN_PIPELINE_ORDER"),
+    "get_default_registry": ("leyla.core.registry", "get_default_registry"),
+    "SlurmRunner": ("leyla.core.slurm", "SlurmRunner"),
+    "render_module_loads": ("leyla.core.slurm", "render_module_loads"),
+    "render_sbatch_headers": ("leyla.core.slurm", "render_sbatch_headers"),
+    "render_slurm_script": ("leyla.core.slurm", "render_slurm_script"),
+    "write_slurm_script": ("leyla.core.slurm", "write_slurm_script"),
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EXPORTS:
+        mod_name, attr_name = _EXPORTS[name]
+        return getattr(import_module(mod_name), attr_name)
+    raise AttributeError(f"module 'leyla.core' has no attribute {name!r}")
