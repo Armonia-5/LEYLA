@@ -14,8 +14,9 @@ from leyla.blocks.colvar_viz.plotter import generate_colvar_outputs, resolve_plo
 from leyla.core.colvar import (
     build_frame_to_row_lookup,
     build_nd_grid,
+    check_header_cv_compatibility,
+    compute_cv_space_id,
     extract_cv_matrix,
-    extract_header_cv_vector,
     map_frames_to_colvar,
     parse_colvar_file,
     parse_xyz_comment_kv,
@@ -176,11 +177,13 @@ def _write_stratified_test_files(
     colvar_data: dict[str, Any],
     cv_columns: list[str | int],
     *,
+    cv_space_id: str | None = None,
     write_pdb: bool = False,
 ) -> dict[str, Any]:
     """Stream `traj_xyz` and write stratified test XYZ, mapping table, and optional PDB."""
     target_indices = set(int(i) for i in sampling_res["selected_orig_indices"])
     cv_matrix, cv_labels, _ = extract_cv_matrix(colvar_data, cv_columns)
+    eff_space_id = compute_cv_space_id(cv_space_id, cv_labels)
     row_lookup = build_frame_to_row_lookup(colvar_data)
 
     out_lines: list[str] = []
@@ -217,6 +220,7 @@ def _write_stratified_test_files(
                 continue
 
             updated_comment = upsert_comment_kv(comment, "orig_frame_index", str(eff_idx))
+            updated_comment = upsert_comment_kv(updated_comment, "cv_space_id", eff_space_id)
             vals = cv_matrix[row_lookup[eff_idx]]
             for d_idx, val in enumerate(vals):
                 updated_comment = upsert_comment_kv(
@@ -347,6 +351,9 @@ class ColvarVizBlock(BaseBlock):
 
         colvar_data = parse_colvar_file(colvar_path, stride=stride)
         bg_cv, cv_labels, _ = extract_cv_matrix(colvar_data, cv_columns)
+        explicit_space_id = cv_cfg.get("cv_space_id")
+        eff_space_id = compute_cv_space_id(explicit_space_id, cv_labels)
+        use_prev_cv = bool(cv_cfg.get("use_previous_cv_headers", True))
         bg_indices = colvar_data["orig_row_indices"]
         row_lookup = build_frame_to_row_lookup(colvar_data)
         plot_pairs = resolve_plot_pairs(len(cv_labels), plot_pairs_cfg)
@@ -430,13 +437,31 @@ class ColvarVizBlock(BaseBlock):
         new_cv: list[np.ndarray] = []
         cp2k_all_orig: set[int] = set()
 
+        ignored_prev_cv_headers = 0
+        warned_cv_space = False
+
         if cp2k_extxyz is not None:
             cp_unmapped = 0
             for rec in read_xyz_frame_headers(cp2k_extxyz):
                 o_idx = rec["orig_frame_index"]
                 if o_idx is not None:
                     cp2k_all_orig.add(int(o_idx))
-                header_cv = extract_header_cv_vector(rec["kv"], cv_labels)
+                header_cv, reject_reason = check_header_cv_compatibility(
+                    rec["kv"],
+                    cv_labels,
+                    current_cv_space_id=eff_space_id,
+                    explicit_cv_space_id=explicit_space_id,
+                    use_previous_cv_headers=use_prev_cv,
+                )
+                if reject_reason is not None:
+                    ignored_prev_cv_headers += 1
+                    if not warned_cv_space:
+                        log(
+                            f"Ignoring legacy header cv_* coordinates in '{cp2k_extxyz.name}': {reject_reason}.",
+                            "WARNING",
+                        )
+                        warned_cv_space = True
+
                 if o_idx is not None and o_idx in row_lookup and header_cv is None:
                     new_orig.append(int(o_idx))
                     new_cv.append(bg_cv[row_lookup[o_idx]])
@@ -475,7 +500,21 @@ class ColvarVizBlock(BaseBlock):
                 tr_path = find_file(str(tr_name), step3_dir, ctx.root_dir)
                 if tr_path.is_file() and (cp2k_extxyz is None or tr_path.resolve() != cp2k_extxyz.resolve()):
                     for rec in read_xyz_frame_headers(tr_path):
-                        hcv = extract_header_cv_vector(rec["kv"], cv_labels)
+                        hcv, reject_reason = check_header_cv_compatibility(
+                            rec["kv"],
+                            cv_labels,
+                            current_cv_space_id=eff_space_id,
+                            explicit_cv_space_id=explicit_space_id,
+                            use_previous_cv_headers=use_prev_cv,
+                        )
+                        if reject_reason is not None:
+                            ignored_prev_cv_headers += 1
+                            if not warned_cv_space:
+                                log(
+                                    f"Ignoring legacy header cv_* coordinates in '{tr_path.name}': {reject_reason}.",
+                                    "WARNING",
+                                )
+                                warned_cv_space = True
                         if hcv is not None:
                             old_orig.append(int(rec["orig_frame_index"]) if rec["orig_frame_index"] is not None else -1)
                             old_cv.append(hcv)
@@ -570,6 +609,7 @@ class ColvarVizBlock(BaseBlock):
                 sampling_res,
                 colvar_data,
                 cv_columns,
+                cv_space_id=explicit_space_id,
                 write_pdb=bool(strat_cfg.get("write_pdb", False)),
             )
             strat_info.update(
@@ -604,6 +644,9 @@ class ColvarVizBlock(BaseBlock):
             "colvar_file": to_posix_path(colvar_path),
             "colvar_stride": stride,
             "cv_labels": cv_labels,
+            "cv_space_id": eff_space_id,
+            "use_previous_cv_headers": use_prev_cv,
+            "ignored_prev_cv_headers": ignored_prev_cv_headers,
             "plot_pairs": [list(p) for p in plot_pairs],
             "grid": {
                 "n_cells_occupied": int(grid_info["n_cells_occupied"]),

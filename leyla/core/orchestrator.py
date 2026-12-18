@@ -68,6 +68,34 @@ class PipelineOrchestrator:
         # 1. Validate inter-block contracts BEFORE creating any folder or submitting any job
         self.registry.validate_sequence(block_names)
 
+        # Fail-fast pre-flight checks before launching any upstream SLURM job
+        fill_cfg = self.config.get("blocks", {}).get("colvar_fill", {})
+        fill_enabled = bool(fill_cfg.get("enabled", False))
+        if "colvar_fill" in block_names and fill_enabled:
+            from leyla.core.colvar import parse_colvar_file
+            from leyla.core.utils import find_file
+
+            cf_path = find_file(str(fill_cfg.get("colvar_file", "COLVAR")), self.root_dir, self.src_dir)
+            if not cf_path.is_file():
+                raise FileNotFoundError(
+                    f"colvar_fill.enabled=true requires an existing COLVAR file, but '{cf_path}' was not found."
+                )
+            parse_colvar_file(cf_path, stride=int(fill_cfg.get("colvar_stride", 1)))
+
+        if "cp2k_reftraj" in block_names:
+            ref_cfg = self.config.get("blocks", {}).get("cp2k_reftraj", {})
+            if ref_cfg.get("max_frames_per_chunk") is not None:
+                c_idx = block_names.index("cp2k_reftraj")
+                has_upstream_async = (
+                    "soap_filter" in block_names[:c_idx]
+                    or ("colvar_fill" in block_names[:c_idx] and fill_enabled)
+                )
+                if has_upstream_async and not self.dry_run:
+                    raise ValueError(
+                        "Cannot use blocks.cp2k_reftraj.max_frames_per_chunk when chaining after "
+                        "soap_filter/colvar_fill. Use a fixed blocks.cp2k_reftraj.n_chunks instead."
+                    )
+
         # 2. Check upstream disk inputs for the entry block when starting mid-pipeline or at step 1
         first_block = self.registry.get(block_names[0])
         first_work_dir = self._resolve_work_dir(
@@ -104,6 +132,10 @@ class PipelineOrchestrator:
         invocation_id = uuid.uuid4().hex[:12]
 
         for idx, name in enumerate(block_names):
+            if name == "colvar_fill" and not fill_enabled:
+                log("Skipping optional block 'colvar_fill' (blocks.colvar_fill.enabled is false).")
+                continue
+
             block = self.registry.get(name)
             work_dir = self._resolve_work_dir(block.name, block.default_dirname, work_dirs)
             dep_str = format_afterok_dependency(prev_job_ids)

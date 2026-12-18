@@ -30,7 +30,7 @@ from leyla.core.registry import (
 
 def test_registry_step8_contracts_and_standalone_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = get_default_registry()
-    assert len(MAIN_PIPELINE_ORDER) == 8
+    assert len(MAIN_PIPELINE_ORDER) == 9
     assert MAIN_PIPELINE_ORDER[-1] == "model_export"
     assert reg.get("model_export").category == "main"
     assert reg.resolve_legacy_range(1, 8)[-1] == "model_export"

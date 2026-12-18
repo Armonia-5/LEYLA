@@ -12,6 +12,7 @@ import yaml
 
 from leyla.blocks.cp2k_to_ase.outlier_filter import Z_TO_SYMBOL, parse_e0s
 from leyla.blocks.model_export.worker import resolve_atomic_numbers
+from leyla.core.colvar import parse_colvar_file
 from leyla.core.config import ConfigError, load_config
 from leyla.core.registry import ContractValidationError, get_default_registry
 from leyla.core.utils import to_posix_path
@@ -251,10 +252,58 @@ def run_preflight_checks(
                     )
                 )
 
+    # Check 3B: colvar_fill when enabled
+    fill_cfg = blocks_cfg.get("colvar_fill", {})
+    fill_enabled = bool(fill_cfg.get("enabled", False))
+    if "colvar_fill" in resolved_blocks and fill_enabled:
+        fill_dir = r_dir / str(fill_cfg.get("dirname") or "03B_COLVAR_FILL")
+        cf_name = str(fill_cfg.get("colvar_file", "COLVAR"))
+        found_cf = _find_in_root_or_block(cf_name, r_dir, fill_dir)
+        if found_cf is None:
+            issues.append(
+                CheckIssue(
+                    severity="ERROR",
+                    category="inputs",
+                    block="colvar_fill",
+                    message=(
+                        f"colvar_fill.enabled=true requires COLVAR file '{cf_name}' in "
+                        f"{to_posix_path(r_dir)} or {to_posix_path(fill_dir)}."
+                    ),
+                )
+            )
+        else:
+            try:
+                parse_colvar_file(found_cf, stride=int(fill_cfg.get("colvar_stride", 1)))
+            except (OSError, ValueError) as exc:
+                issues.append(
+                    CheckIssue(
+                        severity="ERROR",
+                        category="inputs",
+                        block="colvar_fill",
+                        message=f"Invalid/empty COLVAR file for colvar_fill: {exc}",
+                    )
+                )
+
     # Check 3 & Check 2 (CP2K &KIND): cp2k_reftraj .inp integrity
     if "cp2k_reftraj" in resolved_blocks and "cp2k_reftraj" in blocks_cfg:
         ref_cfg = blocks_cfg["cp2k_reftraj"]
         ref_dir = r_dir / ref_cfg.get("dirname", "04_REFTRAJ")
+        if ref_cfg.get("max_frames_per_chunk") is not None:
+            c_idx = resolved_blocks.index("cp2k_reftraj")
+            if "soap_filter" in resolved_blocks[:c_idx] or (
+                "colvar_fill" in resolved_blocks[:c_idx] and fill_enabled
+            ):
+                issues.append(
+                    CheckIssue(
+                        severity="ERROR",
+                        category="parameters",
+                        block="cp2k_reftraj",
+                        message=(
+                            "blocks.cp2k_reftraj.max_frames_per_chunk cannot be used when chaining after "
+                            "soap_filter/colvar_fill. Use a fixed integer blocks.cp2k_reftraj.n_chunks instead."
+                        ),
+                    )
+                )
         inp_name = ref_cfg.get("inp_file", "intermediate_reftraj.inp")
         inp_path = _find_in_root_or_block(str(inp_name), r_dir, ref_dir)
         if inp_path is None:

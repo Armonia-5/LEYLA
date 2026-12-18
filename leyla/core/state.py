@@ -171,6 +171,29 @@ def inspect_block_on_disk(
             "metrics": {"frames": frames, "output_file": out_name if out_path.is_file() else None},
         }
 
+    if block_name == "colvar_fill":
+        if not bool(blk_cfg.get("enabled", False)):
+            res_path = work_dir / "colvar_fill_results.json"
+            if not res_path.is_file():
+                return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        res_path = work_dir / "colvar_fill_results.json"
+        if not res_path.is_file():
+            return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        try:
+            payload = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        return {
+            "status": "DONE",
+            "work_dir": rel_work_dir,
+            "metrics": {
+                "soap_frames": int(payload.get("soap_frames", 0)),
+                "added_frames": int(payload.get("added_frames", 0)),
+                "total_frames": int(payload.get("total_combined_frames", 0)),
+                "cv_space_id": payload.get("cv_space_id"),
+            },
+        }
+
     if block_name == "cp2k_reftraj":
         snap = inspect_cp2k_reftraj(cfg, r_dir, squeue_jobs=None)
         if not snap.get("configured"):
@@ -453,6 +476,14 @@ def build_frame_funnel(blocks_report: dict[str, dict[str, Any]]) -> dict[str, An
         parts.append(f"SOAP: {fr}")
         steps.append({"block": "soap_filter", "label": "SOAP", "count": fr})
 
+    b3b = blocks_report.get("colvar_fill", {})
+    if b3b.get("status") not in (None, "NOT_RUN"):
+        m3b = b3b.get("metrics", {})
+        added = int(m3b.get("added_frames", 0))
+        tot = int(m3b.get("total_frames", 0))
+        parts.append(f"ColvarFill: +{added} ({tot})")
+        steps.append({"block": "colvar_fill", "label": "ColvarFill", "added": added, "count": tot})
+
     b4 = blocks_report.get("cp2k_reftraj", {})
     if b4.get("status") not in (None, "NOT_RUN"):
         m4 = b4.get("metrics", {})
@@ -624,6 +655,10 @@ def _format_block_metrics(block_name: str, metrics: dict[str, Any]) -> str:
         return f"selected={metrics.get('frames', 0)} eval={metrics.get('evaluated_frames', 0)}"
     if block_name == "soap_filter":
         return f"frames={metrics.get('frames', 0)}" if metrics.get("output_file") else "-"
+    if block_name == "colvar_fill":
+        tot = metrics.get("total_frames", 0)
+        added = metrics.get("added_frames", 0)
+        return f"+{added} -> total={tot}" if tot or added else "-"
     if block_name == "cp2k_reftraj":
         tot = metrics.get("total_snaps")
         done = metrics.get("done_snaps", 0)

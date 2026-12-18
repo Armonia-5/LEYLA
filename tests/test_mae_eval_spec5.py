@@ -340,7 +340,7 @@ def test_disjoint_sampling_registry_and_dry_run(
     # 1) Registry & leyla list invariants
     reg = get_default_registry()
     assert "mae_eval" not in MAIN_PIPELINE_ORDER
-    assert len(MAIN_PIPELINE_ORDER) == 8
+    assert len(MAIN_PIPELINE_ORDER) == 9
     assert reg.get("mae_eval").category == "transversal"
     reg.validate_sequence(["mae_eval"])
     reg.validate_sequence(["mace_training", "model_selection", "mae_eval"])

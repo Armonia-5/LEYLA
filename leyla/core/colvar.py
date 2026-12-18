@@ -9,7 +9,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from leyla.core.utils import ensure_dir, to_posix_path
+from leyla.core.utils import ensure_dir, log, to_posix_path
 
 _COMMENT_KV_RE = re.compile(r'([A-Za-z0-9_.-]+)=("([^"]*)"|\'([^\']*)\'|(\S+))')
 _INT_RE = re.compile(r"^[-+]?\d+$")
@@ -197,6 +197,16 @@ def extract_cv_matrix(
     return matrix, col_labels, col_indices
 
 
+def compute_cv_space_id(
+    cv_space_id: str | None,
+    col_labels: Sequence[str],
+) -> str:
+    """Return explicit CV space signature or deterministic fallback from resolved column labels."""
+    if cv_space_id is not None and str(cv_space_id).strip():
+        return str(cv_space_id).strip()
+    return "|".join(str(lbl) for lbl in col_labels)
+
+
 def extract_header_cv_vector(kv: dict[str, Any], cv_labels: Sequence[str]) -> list[float] | None:
     """Extract embedded CV values (cv_0, cv_1, ... or cv_<label>) from an extxyz comment dict."""
     vec: list[float] = []
@@ -217,6 +227,28 @@ def extract_header_cv_vector(kv: dict[str, Any], cv_labels: Sequence[str]) -> li
             return None
         vec.append(found_val)
     return vec
+
+
+def check_header_cv_compatibility(
+    kv: dict[str, Any],
+    cv_labels: Sequence[str],
+    *,
+    current_cv_space_id: str,
+    explicit_cv_space_id: str | None = None,
+    use_previous_cv_headers: bool = True,
+) -> tuple[list[float] | None, str | None]:
+    """Validate and extract header `cv_*` vector respecting `cv_space_id` and `use_previous_cv_headers`."""
+    vec = extract_header_cv_vector(kv, cv_labels)
+    if vec is None:
+        return None, None
+    if not use_previous_cv_headers:
+        return None, "use_previous_cv_headers=false"
+    hdr_sid = kv.get("cv_space_id")
+    if hdr_sid is not None and str(hdr_sid) != str(current_cv_space_id):
+        return None, f"cv_space_id mismatch (header='{hdr_sid}', expected='{current_cv_space_id}')"
+    if explicit_cv_space_id is not None and hdr_sid is None:
+        return None, f"missing cv_space_id in header (expected '{current_cv_space_id}')"
+    return vec, None
 
 
 def read_xyz_frame_headers(path: str | Path) -> list[dict[str, Any]]:
@@ -348,14 +380,17 @@ def annotate_cv_headers(
     cv_columns: Sequence[str | int],
     *,
     fallback_positional: bool = False,
+    cv_space_id: str | None = None,
+    selection_source: str | None = None,
 ) -> dict[str, Any]:
-    """Stream an XYZ/extxyz file and annotate mapped frames with `cv_0=... cv_1=...` in headers."""
+    """Stream an XYZ/extxyz file and annotate mapped frames with `cv_0=... cv_space_id=...` in headers."""
     in_path = Path(in_xyz)
     out_path = Path(out_xyz)
     if not in_path.is_file():
         raise FileNotFoundError(f"Input XYZ file not found: {in_path}")
 
     cv_matrix, col_labels, _ = extract_cv_matrix(colvar_data, cv_columns)
+    eff_space_id = compute_cv_space_id(cv_space_id, col_labels)
     row_lookup = build_frame_to_row_lookup(colvar_data)
 
     ensure_dir(out_path.parent)
@@ -386,8 +421,12 @@ def annotate_cv_headers(
                 else (frame_pos if fallback_positional else None)
             )
 
+            if selection_source is not None:
+                comment = upsert_comment_kv(comment, "selection_source", str(selection_source))
+
             if target_idx is not None and target_idx in row_lookup:
                 vals = cv_matrix[row_lookup[target_idx]]
+                comment = upsert_comment_kv(comment, "cv_space_id", eff_space_id)
                 for d_idx, val in enumerate(vals):
                     comment = upsert_comment_kv(comment, f"cv_{d_idx}", f"{float(val):.8f}")
                 annotated_count += 1
@@ -407,6 +446,7 @@ def annotate_cv_headers(
         "annotated_count": annotated_count,
         "unmapped_count": unmapped_count,
         "cv_labels": col_labels,
+        "cv_space_id": eff_space_id,
         "output_xyz": to_posix_path(out_path),
     }
 
@@ -642,4 +682,227 @@ def sample_stratified_frames(
         "n_cells_covered": len(covered_cells),
         "n_eligible_cells": len(eligible_cells),
         "n_total_occupied_cells": int(global_grid["n_cells_occupied"]),
+    }
+
+
+def _digitize_points(pts: np.ndarray, edges: list[np.ndarray]) -> list[tuple[int, ...]]:
+    if pts.size == 0:
+        return []
+    n_dims = len(edges)
+    bin_coords = []
+    for d in range(n_dims):
+        dim_edges = edges[d]
+        coords = np.searchsorted(dim_edges[1:-1], pts[:, d], side="right")
+        coords = np.clip(coords, 0, max(0, len(dim_edges) - 2))
+        bin_coords.append(coords)
+    return [tuple(int(bin_coords[d][i]) for d in range(n_dims)) for i in range(len(pts))]
+
+
+def select_colvar_fill_frames(
+    colvar_data: dict[str, Any],
+    cv_columns: Sequence[str | int],
+    *,
+    covered_orig_indices: Iterable[int] = (),
+    extra_covered_cv_points: np.ndarray | Sequence[Sequence[float]] | None = None,
+    uncertainties_by_frame: dict[int, float] | None = None,
+    frames_per_cell: int = 1,
+    max_added_frames: int | None = None,
+    strategy: str = "highest_safe_uncertainty",
+    max_uncertainty: float | None = None,
+    fallback_lowest_if_all_above_max: bool = True,
+    seed: int = 42,
+    grid_spacing: Sequence[float] | None = None,
+    n_bins: int = 40,
+    cv_bounds: Sequence[Sequence[float]] | None = None,
+) -> dict[str, Any]:
+    """Identify empty CV grid cells and select safe frames to fill coverage holes."""
+    if isinstance(frames_per_cell, bool) or not isinstance(frames_per_cell, int) or frames_per_cell < 1:
+        raise ValueError(f"frames_per_cell must be an integer >= 1, got {frames_per_cell!r}.")
+    if max_added_frames is not None and (
+        isinstance(max_added_frames, bool)
+        or not isinstance(max_added_frames, int)
+        or max_added_frames < 1
+    ):
+        raise ValueError(f"max_added_frames must be null or an integer >= 1, got {max_added_frames!r}.")
+    strat_norm = str(strategy).strip()
+    if strat_norm not in ("highest_safe_uncertainty", "random"):
+        raise ValueError(
+            f"strategy={strategy!r} must be 'highest_safe_uncertainty' or 'random'."
+        )
+
+    cv_matrix, col_labels, _ = extract_cv_matrix(colvar_data, cv_columns)
+    orig_row_indices = np.asarray(colvar_data["orig_row_indices"], dtype=np.int64)
+    frame_indices = np.asarray(
+        colvar_data.get("frame_indices", np.arange(len(orig_row_indices), dtype=np.int64)),
+        dtype=np.int64,
+    )
+
+    global_grid = build_nd_grid(
+        cv_matrix,
+        grid_spacing=grid_spacing,
+        n_bins=n_bins,
+        cv_bounds=cv_bounds,
+    )
+    edges = global_grid["edges"]
+    bounds_used = global_grid["bounds"]
+    cell_to_positions: dict[tuple[int, ...], list[int]] = global_grid["cell_to_positions"]
+    covered_set = {int(idx) for idx in covered_orig_indices}
+    unc_map = uncertainties_by_frame or {}
+
+    # Compute which cells are already covered by SOAP/compatible previous dataset
+    covered_cells: set[tuple[int, ...]] = set()
+    for cell_key, pos_list in cell_to_positions.items():
+        if any(int(frame_indices[p]) in covered_set for p in pos_list):
+            covered_cells.add(cell_key)
+
+    if extra_covered_cv_points is not None:
+        extra_arr = np.asarray(extra_covered_cv_points, dtype=np.float64)
+        if extra_arr.ndim == 1 and extra_arr.size > 0:
+            extra_arr = extra_arr[np.newaxis, :]
+        if extra_arr.ndim == 2 and extra_arr.shape[0] > 0:
+            if extra_arr.shape[1] != len(col_labels):
+                raise ValueError(
+                    f"extra_covered_cv_points dim mismatch: expected {len(col_labels)}, got {extra_arr.shape[1]}."
+                )
+            in_b = np.ones(len(extra_arr), dtype=bool)
+            for d_idx, (lo, hi) in enumerate(bounds_used):
+                in_b &= (extra_arr[:, d_idx] >= lo) & (extra_arr[:, d_idx] <= hi)
+            for ck in _digitize_points(extra_arr[in_b], edges):
+                covered_cells.add(ck)
+
+    empty_cells = [k for k in sorted(cell_to_positions.keys()) if k not in covered_cells]
+    rng = np.random.default_rng(int(seed))
+    cell_order_perm = rng.permutation(len(empty_cells)) if empty_cells else np.array([], dtype=np.int64)
+    cell_rank_by_key = {empty_cells[int(idx)]: rank for rank, idx in enumerate(cell_order_perm)}
+
+    candidates_selected: list[dict[str, Any]] = []
+    fallback_cells_used = 0
+    skipped_unsafe_cells = 0
+
+    for cell_key in empty_cells:
+        cands = [
+            (pos, int(frame_indices[pos]), unc_map.get(int(frame_indices[pos])))
+            for pos in cell_to_positions[cell_key]
+            if int(frame_indices[pos]) not in covered_set
+        ]
+        if not cands:
+            continue
+
+        has_cell_unc = any(
+            sig is not None and math.isfinite(float(sig)) for _, _, sig in cands
+        )
+
+        if strat_norm == "random" or not has_cell_unc:
+            perm = rng.permutation(len(cands))
+            pick_n = min(frames_per_cell, len(cands))
+            for round_idx in range(pick_n):
+                pos, fidx, sig = cands[int(perm[round_idx])]
+                candidates_selected.append(
+                    {
+                        "pos": pos,
+                        "frame_idx": fidx,
+                        "raw_row": int(orig_row_indices[pos]),
+                        "sigma": float(sig) if sig is not None and math.isfinite(float(sig)) else None,
+                        "cell": cell_key,
+                        "tier": 2,
+                        "tier_score": 0.0,
+                        "round_idx": round_idx,
+                        "cell_rank": cell_rank_by_key[cell_key],
+                    }
+                )
+            continue
+
+        finite_cands = [
+            (pos, fidx, float(sig))
+            for pos, fidx, sig in cands
+            if sig is not None and math.isfinite(float(sig))
+        ]
+        if max_uncertainty is not None:
+            safe_cands = [c for c in finite_cands if c[2] <= float(max_uncertainty)]
+            unsafe_cands = [c for c in finite_cands if c[2] > float(max_uncertainty)]
+        else:
+            safe_cands = finite_cands
+            unsafe_cands = []
+
+        if safe_cands:
+            safe_sorted = sorted(safe_cands, key=lambda x: (-x[2], x[1]))
+            for round_idx, (pos, fidx, sig) in enumerate(safe_sorted[:frames_per_cell]):
+                candidates_selected.append(
+                    {
+                        "pos": pos,
+                        "frame_idx": fidx,
+                        "raw_row": int(orig_row_indices[pos]),
+                        "sigma": sig,
+                        "cell": cell_key,
+                        "tier": 0,
+                        "tier_score": -sig,  # highest safe sigma sorts first
+                        "round_idx": round_idx,
+                        "cell_rank": cell_rank_by_key[cell_key],
+                    }
+                )
+        elif unsafe_cands:
+            unsafe_sorted = sorted(unsafe_cands, key=lambda x: (x[2], x[1]))
+            if fallback_lowest_if_all_above_max:
+                fallback_cells_used += 1
+                min_sig = unsafe_sorted[0][2]
+                log(
+                    f"Empty CV cell {cell_key} has all {len(unsafe_cands)} frame(s) above max_uncertainty="
+                    f"{max_uncertainty}; fallback picking lowest sigma={min_sig:.6f}.",
+                    "WARNING",
+                )
+                for round_idx, (pos, fidx, sig) in enumerate(unsafe_sorted[:frames_per_cell]):
+                    candidates_selected.append(
+                        {
+                            "pos": pos,
+                            "frame_idx": fidx,
+                            "raw_row": int(orig_row_indices[pos]),
+                            "sigma": sig,
+                            "cell": cell_key,
+                            "tier": 1,
+                            "tier_score": sig,  # lowest fallback sigma sorts first within tier 1
+                            "round_idx": round_idx,
+                            "cell_rank": cell_rank_by_key[cell_key],
+                        }
+                    )
+            else:
+                skipped_unsafe_cells += 1
+
+    n_before_cap = len(candidates_selected)
+    truncated_by_cap = False
+    if max_added_frames is not None and n_before_cap > int(max_added_frames):
+        truncated_by_cap = True
+        candidates_selected.sort(
+            key=lambda c: (c["tier"], c["round_idx"], c["tier_score"], c["cell_rank"], c["frame_idx"])
+        )
+        candidates_selected = candidates_selected[: int(max_added_frames)]
+
+    # Final ordering by ascending trajectory frame index for deterministic streaming
+    candidates_selected.sort(key=lambda c: c["frame_idx"])
+    picked_positions = [c["pos"] for c in candidates_selected]
+    selected_orig = [c["frame_idx"] for c in candidates_selected]
+    selected_raw = [c["raw_row"] for c in candidates_selected]
+    selected_unc = [c["sigma"] for c in candidates_selected]
+    selected_cv = (
+        cv_matrix[picked_positions]
+        if picked_positions
+        else np.empty((0, len(col_labels)), dtype=np.float64)
+    )
+    cells_filled = len({c["cell"] for c in candidates_selected})
+
+    return {
+        "selected_orig_indices": selected_orig,
+        "selected_raw_colvar_rows": selected_raw,
+        "selected_positions": picked_positions,
+        "selected_cv_values": selected_cv,
+        "selected_uncertainties": selected_unc,
+        "cv_labels": col_labels,
+        "n_total_occupied_cells": int(global_grid["n_cells_occupied"]),
+        "n_covered_cells_before": len(covered_cells),
+        "n_empty_cells": len(empty_cells),
+        "n_cells_filled": cells_filled,
+        "n_candidates_before_cap": n_before_cap,
+        "n_selected": len(candidates_selected),
+        "truncated_by_cap": truncated_by_cap,
+        "fallback_cells_used": fallback_cells_used,
+        "skipped_unsafe_cells": skipped_unsafe_cells,
     }

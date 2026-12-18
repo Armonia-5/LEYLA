@@ -109,6 +109,14 @@ handle_sigterm() {
 trap handle_sigterm TERM
 
 # =========================================================================
+# FAST-EXIT GUARD FOR ALREADY COMPLETED OR EMPTY CHUNKS (e.g. cp2k_prep)
+# =========================================================================
+if [ -f "$STATUS_FILE" ] && grep -Eq '"status"[[:space:]]*:[[:space:]]*"COMPLETED"' "$STATUS_FILE" 2>/dev/null; then
+    echo "Chunk '$CHUNK_ID' is already marked COMPLETED in $STATUS_FILE. Exiting cleanly."
+    exit 0
+fi
+
+# =========================================================================
 # PREVENTIVE SYSTEM CHECK
 # =========================================================================
 LAST_SNAPSHOT=$(grep "LAST_SNAPSHOT" "$BASE_DIR/$INP_FILE" 2>/dev/null | awk '{print $2}' | tr -d ',\r')

@@ -240,7 +240,7 @@ def test_cli_check_and_monitor_end_to_end(tmp_path: Path, capsys, make_v2_config
     assert rc_check == 0
     check_payload = json.loads(capsys.readouterr().out)
     assert check_payload["error_count"] == 0
-    assert len(check_payload["blocks"]) == 8
+    assert len(check_payload["blocks"]) == 9
 
     # 2. `leyla monitor --no-squeue --json`
     rc_mon = cli_main(["monitor", "--config", str(cfg_path), "--root", str(tmp_path), "--no-squeue", "--json"])

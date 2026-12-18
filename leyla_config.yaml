@@ -156,6 +156,39 @@ blocks:
       error: "screening.err"
 
   ##############################################
+  # BLOCK 3B: OPTIONAL PRE-CP2K CV ENRICHMENT (Spec 10b)
+  colvar_fill:
+    enabled: false                          # false = skipped cleanly (Step 4 reads 03_SOAP directly)
+    dirname: "03B_COLVAR_FILL"
+    colvar_file: "COLVAR"                   # Required if enabled: true (fail-fast if missing/empty)
+    colvar_stride: 1
+    cv_columns: ["deep.node-0", "deep.node-1"]
+    cv_space_id: null                       # Optional CV space signature (e.g. "deeptda_v1"); null uses column labels
+    use_previous_cv_headers: true           # false ignores legacy cv_* headers from previous generations
+    prev_colvar_file: null                  # Optional COLVAR for legacy dataset points without cv_* headers
+    cv_bounds: null                         # Optional [[min0, max0], ...]
+    grid_spacing: null                      # Optional [dx, dy, ...]; null uses n_bins
+    n_bins: 40
+    frames_per_cell: 1                      # Frames extracted per empty CV grid cell
+    max_added_frames: null                  # Optional cap (e.g. 50) to bound CP2K budget; null = no cap
+    strategy: "highest_safe_uncertainty"    # "highest_safe_uncertainty" | "random"
+    max_uncertainty: null                   # null inherits blocks.mace_uncertainty.threshold_max
+    fallback_lowest_if_all_above_max: true  # true picks lowest sigma in cell (+ warning); false skips cell
+    seed: 42
+    out_combined_xyz: "combined_for_cp2k.xyz"
+    out_added_xyz: "colvar_added.xyz"
+    write_pdb: false
+    slurm:                                  # Used only when queued behind soap_filter
+      profile: "cpu_dcgp"
+      partition: "dcgp_usr_prod"
+      time: "00:30:00"
+      ntasks: 1
+      cpus_per_task: 4
+      job_name: "colvar_fill"
+      output: "colvar_fill.out"
+      error: "colvar_fill.err"
+
+  ##############################################
   # BLOCK 4: CP2K REFTRAJ EVALUATION
   cp2k_reftraj:
     dirname: "04_REFTRAJ"
@@ -384,6 +417,8 @@ transversal:
     colvar_file: "COLVAR"               # Single or concatenated multi-walker PLUMED COLVAR path
     colvar_stride: 1                    # Stride over non-comment COLVAR rows (1 = keep all)
     cv_columns: ["deep.node-0", "deep.node-1"]  # '#! FIELDS' names OR 1-based column indices (1D, 2D, or 3D+)
+    cv_space_id: null                   # Optional CV space signature matching blocks.colvar_fill.cv_space_id
+    use_previous_cv_headers: true       # false ignores legacy cv_* headers when plotting 05_cv_dataset_overall
     plot_pairs: null                    # For 3+ CVs: e.g. [[0, 1], [0, 2]]; null plots all ordered pairs
     cv_bounds: null                     # Optional [[min0, max0], [min1, max1], ...] zoom/filter; null = auto
     grid_spacing: null                  # Optional [dx, dy, ...] binning step; null uses n_bins

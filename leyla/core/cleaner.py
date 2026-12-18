@@ -96,6 +96,11 @@ _HARD_PROTECTED_EXACT_NAMES = frozenset(
         "colvar_viz_results.json",
         "colvar_viz_summary.txt",
         "replot_colvar.py",
+        "colvar_fill_results.json",
+        "colvar_fill_summary.txt",
+        "new_frames_soap.extxyz",
+        "new_frames_colvar.extxyz",
+        "cp2k_to_ase_source_summary.txt",
     }
 )
 _HARD_PROTECTED_SUFFIXES: tuple[str, ...] = (
@@ -180,6 +185,25 @@ def is_hard_protected(
             .get("final_output_name", "all_data_active_learning.extxyz")
         )
         if name in (final_name, "all_data.extxyz"):
+            return True
+
+    # Protect 03B_COLVAR_FILL combined/added datasets, mappings, and reports
+    fill_dir = block_dirs.get("colvar_fill")
+    if fill_dir is not None and _is_within_dir(path, fill_dir):
+        if ".tmp." in name:
+            return False
+        fill_cfg = cfg.get("blocks", {}).get("colvar_fill", {})
+        comb_name = str(fill_cfg.get("out_combined_xyz", "combined_for_cp2k.xyz"))
+        add_name = str(fill_cfg.get("out_added_xyz", "colvar_added.xyz"))
+        add_stem = Path(add_name).stem
+        if name in (
+            comb_name,
+            add_name,
+            f"{add_stem}.pdb",
+            "colvar_fill.mapping.txt",
+            "colvar_fill_summary.txt",
+            "colvar_fill_results.json",
+        ):
             return True
 
     # Protect COLVAR_VIZ plots, .dat tables, replot_colvar.py, reports, and stratified test sets

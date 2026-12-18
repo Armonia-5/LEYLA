@@ -12,8 +12,9 @@ from typing import Any, Callable, Iterable
 from leyla.blocks.cp2k_reftraj.chunking import load_chunks_manifest
 from leyla.blocks.cp2k_to_ase.block import validate_chunks_completeness
 from leyla.blocks.cp2k_to_ase.outlier_filter import run_outlier_filter
+from leyla.core.colvar import parse_xyz_comment_kv
 from leyla.core.config import load_config
-from leyla.core.utils import natural_sort_key
+from leyla.core.utils import natural_sort_key, write_text_lf
 
 _FIRST_SNAP_RE = re.compile(r"^\s*FIRST_SNAPSHOT\s+(\d+)", re.IGNORECASE | re.MULTILINE)
 
@@ -192,6 +193,18 @@ def attach_frame_metadata_to_extxyz(
                     new_header = _upsert_extxyz_header_kv(
                         new_header, "uncertainty", f"{float(meta['uncertainty']):.8g}"
                     )
+                if meta.get("selection_source") is not None:
+                    new_header = _upsert_extxyz_header_kv(
+                        new_header, "selection_source", str(meta["selection_source"])
+                    )
+                if meta.get("cv_space_id") is not None:
+                    new_header = _upsert_extxyz_header_kv(
+                        new_header, "cv_space_id", str(meta["cv_space_id"])
+                    )
+                for cv_key, cv_val in sorted((meta.get("cv_values") or {}).items()):
+                    new_header = _upsert_extxyz_header_kv(
+                        new_header, str(cv_key), f"{float(cv_val):.8f}"
+                    )
             outfile.write(new_header)
             for _ in range(n_atoms):
                 atom_line = infile.readline()
@@ -231,6 +244,90 @@ def _cleanup_directory(
                     os.remove(full_path)
                 except Exception as exc:
                     print(f"    Warning: Unable to remove {item}: {exc}")
+
+
+def _stream_frames_by_source(extxyz_path: Path) -> list[tuple[str | None, list[str]]]:
+    if not extxyz_path.is_file():
+        return []
+    frames: list[tuple[str | None, list[str]]] = []
+    with open(extxyz_path, "r", encoding="utf-8", errors="replace") as handle:
+        while True:
+            n_line = handle.readline()
+            if not n_line:
+                break
+            n_str = n_line.strip()
+            if not n_str or not n_str.isdigit():
+                continue
+            n_atoms = int(n_str)
+            header = handle.readline().rstrip("\r\n")
+            atoms = [handle.readline().rstrip("\r\n") for _ in range(n_atoms)]
+            kv = parse_xyz_comment_kv(header)
+            src = str(kv["selection_source"]) if kv.get("selection_source") is not None else None
+            frames.append((src, [n_str, header, *atoms]))
+    return frames
+
+
+def _write_source_split_outputs(
+    *,
+    final_output_path: Path,
+    work_dir: Path,
+    outlier_filter_cfg: dict[str, Any] | None,
+) -> None:
+    """When COLVAR-selected frames exist, write `new_frames_soap.extxyz`, `new_frames_colvar.extxyz`, and source stats."""
+    surviving = _stream_frames_by_source(final_output_path)
+    rejected_name = str(
+        (outlier_filter_cfg or {}).get("rejected_file", "rejected_outliers.extxyz")
+    )
+    rejected = _stream_frames_by_source(work_dir / rejected_name)
+
+    has_colvar = any(src == "colvar" for src, _ in surviving) or any(
+        src == "colvar" for src, _ in rejected
+    )
+    if not has_colvar:
+        return
+
+    soap_lines: list[str] = []
+    colvar_lines: list[str] = []
+    surv_soap = 0
+    surv_colvar = 0
+    for src, flines in surviving:
+        if src == "colvar":
+            colvar_lines.extend(flines)
+            surv_colvar += 1
+        elif src == "soap":
+            soap_lines.extend(flines)
+            surv_soap += 1
+
+    rej_soap = sum(1 for src, _ in rejected if src == "soap")
+    rej_colvar = sum(1 for src, _ in rejected if src == "colvar")
+
+    write_text_lf(work_dir / "new_frames_soap.extxyz", "\n".join(soap_lines) + ("\n" if soap_lines else ""))
+    write_text_lf(
+        work_dir / "new_frames_colvar.extxyz",
+        "\n".join(colvar_lines) + ("\n" if colvar_lines else ""),
+    )
+
+    breakdown_block = "\n".join(
+        [
+            "",
+            "Source breakdown (selection_source):",
+            f"  soap   -> surviving={surv_soap}, rejected_outliers={rej_soap}",
+            f"  colvar -> surviving={surv_colvar}, rejected_outliers={rej_colvar}",
+            "",
+        ]
+    )
+    if outlier_filter_cfg and outlier_filter_cfg.get("enabled"):
+        summary_name = str(outlier_filter_cfg.get("summary_file", "outlier_filter_summary.txt"))
+        summary_path = work_dir / summary_name
+        if summary_path.is_file():
+            existing = summary_path.read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
+            write_text_lf(summary_path, existing + breakdown_block)
+            return
+
+    write_text_lf(
+        work_dir / "cp2k_to_ase_source_summary.txt",
+        "LEYLA cp2k_to_ase - SOURCE SUMMARY\n" + breakdown_block.lstrip("\n"),
+    )
 
 
 def _collect_conversion_targets(
@@ -396,6 +493,12 @@ def process_cp2k_directories(
             fallback_e0s=fallback_e0s,
         )
         print("---------------------------------------------------")
+
+    _write_source_split_outputs(
+        final_output_path=final_output_path,
+        work_dir=wdir,
+        outlier_filter_cfg=outlier_filter_cfg,
+    )
 
     print("Process completed successfully!")
     return final_output_path

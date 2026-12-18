@@ -78,6 +78,17 @@ def read_xyz_frames_with_metadata(path: str | Path) -> list[dict[str, Any]]:
                     uncertainty = float(kv[ukey])
                     break
 
+            sel_source = str(kv["selection_source"]) if kv.get("selection_source") is not None else None
+            cv_space_id = str(kv["cv_space_id"]) if kv.get("cv_space_id") is not None else None
+            cv_values = {
+                k: float(v)
+                for k, v in kv.items()
+                if k.startswith("cv_")
+                and k[3:].isdigit()
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            }
+
             frames.append(
                 {
                     "n_atoms": n_atoms,
@@ -85,6 +96,9 @@ def read_xyz_frames_with_metadata(path: str | Path) -> list[dict[str, Any]]:
                     "raw_lines": raw_lines,
                     "orig_frame_index": orig_frame_index,
                     "uncertainty": uncertainty,
+                    "selection_source": sel_source,
+                    "cv_space_id": cv_space_id,
+                    "cv_values": cv_values,
                 }
             )
     return frames
@@ -105,11 +119,22 @@ def compute_effective_n_chunks(
     return max(1, min(raw_m, total_frames))
 
 
-def split_contiguous_slices(total_frames: int, n_chunks: int) -> list[tuple[int, int]]:
+def split_contiguous_slices(
+    total_frames: int,
+    n_chunks: int,
+    *,
+    allow_empty: bool = False,
+) -> list[tuple[int, int]]:
     """Split [0, total_frames) into n_chunks contiguous balanced [start, end) slices."""
-    if total_frames <= 0:
-        return [(0, 0)]
-    m_eff = max(1, min(int(n_chunks), total_frames))
+    if allow_empty:
+        m_eff = max(1, int(n_chunks))
+        if total_frames <= 0:
+            return [(0, 0) for _ in range(m_eff)]
+    else:
+        if total_frames <= 0:
+            return [(0, 0)]
+        m_eff = max(1, min(int(n_chunks), total_frames))
+
     base, rem = divmod(total_frames, m_eff)
     slices: list[tuple[int, int]] = []
     start = 0
@@ -192,6 +217,7 @@ def write_chunks_and_manifest(
     max_frames_per_chunk: int | None = None,
     reorder_by_orig_frame_index: bool = False,
     aux_files: Iterable[Path] = (),
+    fixed_n_chunks: bool = False,
 ) -> dict[str, Any]:
     """Create chunk trajectories/inputs and write 04_REFTRAJ/chunks_manifest.json."""
     root = ensure_dir(work_dir)
@@ -204,12 +230,16 @@ def write_chunks_and_manifest(
         ordered_frames, reordered = list(frames), False
 
     total_frames = len(ordered_frames)
-    m_eff = compute_effective_n_chunks(
-        total_frames,
-        n_chunks=n_chunks,
-        max_frames_per_chunk=max_frames_per_chunk,
-    )
-    slices = split_contiguous_slices(total_frames, m_eff)
+    if fixed_n_chunks:
+        m_eff = max(1, int(n_chunks))
+        slices = split_contiguous_slices(total_frames, m_eff, allow_empty=True)
+    else:
+        m_eff = compute_effective_n_chunks(
+            total_frames,
+            n_chunks=n_chunks,
+            max_frames_per_chunk=max_frames_per_chunk,
+        )
+        slices = split_contiguous_slices(total_frames, m_eff)
     aux_list = [Path(p) for p in aux_files if p and Path(p).exists()]
 
     manifest_chunks: list[dict[str, Any]] = []
@@ -231,8 +261,26 @@ def write_chunks_and_manifest(
             and str(existing_status.get("status", "")).upper() == "COMPLETED"
         )
 
-        # Preserve completed chunk inputs/outputs untouched on rerun
-        if not is_completed:
+        if n_sub == 0:
+            if not is_completed:
+                write_text_lf(chunk_dir / traj_filename, "")
+                write_text_lf(
+                    chunk_dir / "chunk_status.json",
+                    json.dumps(
+                        {
+                            "chunk_id": chunk_id,
+                            "status": "COMPLETED",
+                            "empty_chunk": True,
+                            "max_done_snap": 0,
+                            "last_snapshot": 0,
+                            "skipped_count": 0,
+                            "resubmit_count": 0,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                )
+        elif not is_completed:
             xyz_lines: list[str] = []
             for fr in sub_frames:
                 xyz_lines.extend(fr["raw_lines"])
@@ -250,13 +298,18 @@ def write_chunks_and_manifest(
 
         frame_records = []
         for local_idx, fr in enumerate(sub_frames, start=1):
-            frame_records.append(
-                {
-                    "local_snap": local_idx,
-                    "orig_frame_index": fr.get("orig_frame_index"),
-                    "uncertainty": fr.get("uncertainty"),
-                }
-            )
+            rec_item: dict[str, Any] = {
+                "local_snap": local_idx,
+                "orig_frame_index": fr.get("orig_frame_index"),
+                "uncertainty": fr.get("uncertainty"),
+            }
+            if fr.get("selection_source") is not None:
+                rec_item["selection_source"] = fr["selection_source"]
+            if fr.get("cv_space_id") is not None:
+                rec_item["cv_space_id"] = fr["cv_space_id"]
+            if fr.get("cv_values"):
+                rec_item["cv_values"] = fr["cv_values"]
+            frame_records.append(rec_item)
 
         manifest_chunks.append(
             {

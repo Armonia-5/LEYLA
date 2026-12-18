@@ -19,10 +19,12 @@ from leyla.core.utils import (
     find_file,
     log,
     stage_file,
+    to_posix_path,
     write_text_lf,
 )
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "reftraj.sh.tpl"
+_PREP_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "cp2k_prep.sh.tpl"
 
 
 class Cp2kReftrajBlock(BaseBlock):
@@ -36,10 +38,16 @@ class Cp2kReftrajBlock(BaseBlock):
     default_dirname = "04_REFTRAJ"
 
     def _resolve_traj_input(self, ctx: BlockContext) -> Path:
-        soap_cfg = ctx.config.get("blocks", {}).get("soap_filter", {})
-        soap_dirname = soap_cfg.get("dirname", "03_SOAP")
-        soap_output = soap_cfg.get("output_file", "selected_with_soap_final.extxyz")
-        fallback = ctx.root_dir / soap_dirname / soap_output
+        fill_cfg = ctx.config.get("blocks", {}).get("colvar_fill", {})
+        if bool(fill_cfg.get("enabled", False)):
+            fill_dir = str(fill_cfg.get("dirname") or "03B_COLVAR_FILL")
+            fill_out = str(fill_cfg.get("out_combined_xyz") or "combined_for_cp2k.xyz")
+            fallback = ctx.root_dir / fill_dir / fill_out
+        else:
+            soap_cfg = ctx.config.get("blocks", {}).get("soap_filter", {})
+            soap_dirname = soap_cfg.get("dirname", "03_SOAP")
+            soap_output = soap_cfg.get("output_file", "selected_with_soap_final.extxyz")
+            fallback = ctx.root_dir / soap_dirname / soap_output
         return self.resolve_input(ctx, "traj_xyz", fallback)
 
     def check_upstream_inputs(self, ctx: BlockContext) -> list[Path]:
@@ -105,6 +113,41 @@ class Cp2kReftrajBlock(BaseBlock):
         write_slurm_script(script_path, script_content)
         return script_name
 
+    def _render_prep_script(
+        self,
+        *,
+        ctx: BlockContext,
+        slurm_cfg: dict[str, Any],
+        work_dir: Path,
+        cfg_snapshot: Path,
+        traj_src: Path,
+    ) -> str:
+        prep_slurm = copy.deepcopy(slurm_cfg)
+        prep_slurm["ntasks"] = 1
+        prep_slurm["cpus_per_task"] = min(4, int(prep_slurm.get("cpus_per_task", 4) or 4))
+        prep_slurm["time"] = "00:15:00"
+        prep_slurm["job_name"] = "cp2k_prep"
+        prep_slurm["output"] = "cp2k_prep.out"
+        prep_slurm["error"] = "cp2k_prep.err"
+        prep_slurm.pop("signal", None)
+
+        env_activate = str(prep_slurm.get("env_activate", "")).strip()
+        env_line = f'source "{env_activate}"' if env_activate else ""
+        content = (
+            _PREP_TEMPLATE_PATH.read_text(encoding="utf-8")
+            .replace("{{SBATCH_HEADERS}}", render_sbatch_headers(prep_slurm))
+            .replace("{{MODULE_LOADS}}", render_module_loads(prep_slurm.get("modules", [])))
+            .replace("{{ENV_ACTIVATE_LINE}}", env_line)
+            .replace("{{PYTHON_BIN}}", str(prep_slurm.get("python_bin", "python3")))
+            .replace("{{CONFIG_FILE}}", to_posix_path(cfg_snapshot))
+            .replace("{{ROOT_DIR}}", to_posix_path(ctx.root_dir))
+            .replace("{{WORK_DIR}}", to_posix_path(work_dir))
+            .replace("{{TRAJ_SRC}}", to_posix_path(traj_src))
+        )
+        script_name = "cp2k_prep_myjob.sh"
+        write_slurm_script(work_dir / script_name, content)
+        return script_name
+
     def run(self, ctx: BlockContext) -> BlockResult:
         log("=== STARTING STEP 4: CP2K REFTRAJ ===")
         blk_cfg = self.get_block_config(ctx)
@@ -129,6 +172,91 @@ class Cp2kReftrajBlock(BaseBlock):
         traj_src = self._resolve_traj_input(ctx)
         num_frames: int | None = None
         existing_manifest = load_chunks_manifest(work_dir)
+        cfg_snapshot = self.write_normalized_config_snapshot(ctx, work_dir)
+        stage_file(inp_src, work_dir / inp_name)
+        for aux_path in aux_files:
+            stage_file(aux_path, work_dir / aux_path.name)
+
+        use_deferred_prep = (
+            existing_manifest is None
+            and bool(ctx.slurm_dependency)
+            and (not ctx.dry_run or not traj_src.exists())
+        )
+
+        if use_deferred_prep:
+            if blk_cfg.get("max_frames_per_chunk") is not None:
+                raise ValueError(
+                    "Cannot use blocks.cp2k_reftraj.max_frames_per_chunk in deferred chaining behind "
+                    "a queued SLURM job because the total frame count is unknown at submission time. "
+                    "Set a fixed integer blocks.cp2k_reftraj.n_chunks (e.g., n_chunks: 4) or stop at '--to colvar_fill'."
+                )
+            n_chunks_fixed = max(1, int(blk_cfg.get("n_chunks", 1)))
+            prep_script = self._render_prep_script(
+                ctx=ctx,
+                slurm_cfg=slurm_cfg,
+                work_dir=work_dir,
+                cfg_snapshot=cfg_snapshot,
+                traj_src=traj_src,
+            )
+            prep_job_id = ctx.slurm_runner.submit_job(
+                prep_script,
+                work_dir,
+                dry_run=ctx.dry_run,
+                dependency=ctx.slurm_dependency,
+            )
+            prep_dep = f"afterok:{prep_job_id}"
+            multi_chunk = n_chunks_fixed > 1
+            submitted_jobs: list[dict[str, str]] = []
+            pending_job_map: dict[str, str] = {prep_job_id: "Step 4 - CP2K Prep"}
+
+            for idx in range(n_chunks_fixed):
+                if n_chunks_fixed == 1:
+                    chunk_id = "root"
+                    rel_dir = "."
+                    chunk_dir = work_dir
+                else:
+                    chunk_id = f"chunk_{idx:03d}"
+                    rel_dir = chunk_id
+                    chunk_dir = ensure_dir(work_dir / rel_dir)
+
+                script_name = self._render_chunk_script(
+                    ctx=ctx,
+                    blk_cfg=blk_cfg,
+                    slurm_cfg=slurm_cfg,
+                    chunk_dir=chunk_dir,
+                    chunk_id=chunk_id,
+                    multi_chunk=multi_chunk,
+                )
+                job_id = ctx.slurm_runner.submit_job(
+                    script_name,
+                    chunk_dir,
+                    dry_run=ctx.dry_run,
+                    dependency=prep_dep,
+                )
+                script_rel = script_name if rel_dir == "." else f"{rel_dir}/{script_name}"
+                submitted_jobs.append(
+                    {"job_id": job_id, "script": script_rel, "chunk_id": chunk_id}
+                )
+                pending_job_map[job_id] = (
+                    f"Step 4 - CP2K Reftraj ({chunk_id})"
+                    if multi_chunk
+                    else "Step 4 - CP2K Reftraj"
+                )
+
+            ctx.slurm_runner.wait_for_jobs(pending_job_map, dry_run=ctx.dry_run)
+            return BlockResult(
+                block_name=self.name,
+                work_dir=work_dir,
+                artifacts={"cp2k_outputs": work_dir},
+                submitted_jobs=submitted_jobs,
+                dry_run=ctx.dry_run,
+                metadata={
+                    "deferred_prep": True,
+                    "prep_job_id": prep_job_id,
+                    "n_chunks": n_chunks_fixed,
+                    "num_frames": None,
+                },
+            )
 
         if existing_manifest is not None:
             manifest = existing_manifest
@@ -169,8 +297,6 @@ class Cp2kReftrajBlock(BaseBlock):
             }
         else:
             raise FileNotFoundError(f"Trajectory file for cp2k_reftraj not found: {traj_src}")
-
-        self.write_normalized_config_snapshot(ctx, work_dir)
 
         chunks = manifest.get("chunks", [])
         n_chunks_eff = len(chunks)

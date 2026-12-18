@@ -172,11 +172,46 @@ DEFAULT_PROJECT_CONFIG: dict[str, str] = {
     "notes": "",
 }
 
+DEFAULT_COLVAR_FILL_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "dirname": "03B_COLVAR_FILL",
+    "colvar_file": "COLVAR",
+    "colvar_stride": 1,
+    "cv_columns": ["deep.node-0", "deep.node-1"],
+    "cv_space_id": None,
+    "use_previous_cv_headers": True,
+    "prev_colvar_file": None,
+    "cv_bounds": None,
+    "grid_spacing": None,
+    "n_bins": 40,
+    "frames_per_cell": 1,
+    "max_added_frames": None,
+    "strategy": "highest_safe_uncertainty",
+    "max_uncertainty": None,
+    "fallback_lowest_if_all_above_max": True,
+    "seed": 42,
+    "out_combined_xyz": "combined_for_cp2k.xyz",
+    "out_added_xyz": "colvar_added.xyz",
+    "write_pdb": False,
+    "slurm": {
+        "profile": "cpu_dcgp",
+        "partition": "dcgp_usr_prod",
+        "time": "00:30:00",
+        "ntasks": 1,
+        "cpus_per_task": 4,
+        "job_name": "colvar_fill",
+        "output": "colvar_fill.out",
+        "error": "colvar_fill.err",
+    },
+}
+
 DEFAULT_COLVAR_VIZ_CONFIG: dict[str, Any] = {
     "dirname": "COLVAR_VIZ",
     "colvar_file": "COLVAR",
     "colvar_stride": 1,
     "cv_columns": ["deep.node-0", "deep.node-1"],
+    "cv_space_id": None,
+    "use_previous_cv_headers": True,
     "plot_pairs": None,
     "cv_bounds": None,
     "grid_spacing": None,
@@ -423,6 +458,25 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
                 merged_mae[key] = copy.deepcopy(val)
         blocks["mae_eval"] = merged_mae
 
+    # Merge Spec 10b blocks.colvar_fill defaults (disabled by default for 100% V1/Spec 10 parity)
+    raw_cf = blocks.get("colvar_fill")
+    if raw_cf is None:
+        blocks["colvar_fill"] = copy.deepcopy(DEFAULT_COLVAR_FILL_CONFIG)
+    else:
+        if not isinstance(raw_cf, dict):
+            raise ConfigError("blocks.colvar_fill must be a mapping.")
+        merged_cf = copy.deepcopy(DEFAULT_COLVAR_FILL_CONFIG)
+        for key, val in raw_cf.items():
+            if key == "slurm":
+                if not isinstance(val, dict):
+                    raise ConfigError("blocks.colvar_fill.slurm must be a mapping.")
+                merged_slurm = copy.deepcopy(merged_cf["slurm"])
+                merged_slurm.update(copy.deepcopy(val))
+                merged_cf["slurm"] = merged_slurm
+            else:
+                merged_cf[key] = copy.deepcopy(val)
+        blocks["colvar_fill"] = merged_cf
+
     # Merge Spec 10 transversal.colvar_viz defaults (also mirrored into blocks.colvar_viz)
     raw_transversal = cfg.get("transversal")
     if raw_transversal is None:
@@ -476,6 +530,73 @@ def load_config(path: str | Path) -> dict[str, Any]:
     cfg = normalize_config(raw_cfg)
     validate_config(cfg)
     return cfg
+
+
+def _validate_cv_common_fields(section_name: str, cv_cfg: dict[str, Any]) -> int:
+    """Validate shared COLVAR parsing, column selection, and N-D binning fields."""
+    cf = cv_cfg.get("colvar_file", "COLVAR")
+    if not isinstance(cf, str) or not cf.strip():
+        raise ConfigError(f"{section_name}.colvar_file must be a non-empty string.")
+    c_stride = cv_cfg.get("colvar_stride", 1)
+    if isinstance(c_stride, bool) or not isinstance(c_stride, int) or c_stride < 1:
+        raise ConfigError(
+            f"{section_name}.colvar_stride={c_stride!r} must be an integer >= 1."
+        )
+    cv_cols = cv_cfg.get("cv_columns")
+    if not isinstance(cv_cols, list) or not cv_cols:
+        raise ConfigError(
+            f"{section_name}.cv_columns must be a non-empty list of column names or 1-based indices."
+        )
+    for idx, col in enumerate(cv_cols):
+        if isinstance(col, str):
+            if not col.strip():
+                raise ConfigError(f"{section_name}.cv_columns[{idx}] cannot be empty.")
+        elif isinstance(col, int) and not isinstance(col, bool):
+            if col < 1:
+                raise ConfigError(
+                    f"{section_name}.cv_columns[{idx}]={col!r} 1-based index must be >= 1."
+                )
+        else:
+            raise ConfigError(
+                f"{section_name}.cv_columns[{idx}]={col!r} must be a string name or 1-based integer."
+            )
+
+    n_cv = len(cv_cols)
+    n_bins = cv_cfg.get("n_bins", 40)
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ConfigError(f"{section_name}.n_bins={n_bins!r} must be an integer >= 1.")
+
+    g_spacing = cv_cfg.get("grid_spacing")
+    if g_spacing is not None:
+        if not isinstance(g_spacing, list) or len(g_spacing) != n_cv or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0.0
+            for v in g_spacing
+        ):
+            raise ConfigError(
+                f"{section_name}.grid_spacing={g_spacing!r} must be null or a list of {n_cv} positive numbers."
+            )
+
+    cv_bounds = cv_cfg.get("cv_bounds")
+    if cv_bounds is not None:
+        if not isinstance(cv_bounds, list) or len(cv_bounds) != n_cv:
+            raise ConfigError(
+                f"{section_name}.cv_bounds must be null or a list of {n_cv} [min, max] pairs."
+            )
+        for idx, pair in enumerate(cv_bounds):
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pair)
+                or float(pair[0]) >= float(pair[1])
+            ):
+                raise ConfigError(
+                    f"{section_name}.cv_bounds[{idx}]={pair!r} must be [min, max] with min < max."
+                )
+
+    for bkey in ("use_previous_cv_headers",):
+        if bkey in cv_cfg and not isinstance(cv_cfg[bkey], bool):
+            raise ConfigError(f"{section_name}.{bkey} must be a boolean.")
+    return n_cv
 
 
 def validate_config(cfg: dict[str, Any]) -> None:
@@ -791,70 +912,48 @@ def validate_config(cfg: dict[str, Any]) -> None:
         if not isinstance(extra_args, list) or any(not isinstance(a, str) for a in extra_args):
             raise ConfigError("blocks.model_export.symmetrix.extra_args must be a list of strings.")
 
+    cv_fill_cfg = blocks.get("colvar_fill")
+    if cv_fill_cfg:
+        _validate_cv_common_fields("blocks.colvar_fill", cv_fill_cfg)
+        for bkey in ("enabled", "fallback_lowest_if_all_above_max", "write_pdb"):
+            if bkey in cv_fill_cfg and not isinstance(cv_fill_cfg[bkey], bool):
+                raise ConfigError(f"blocks.colvar_fill.{bkey} must be a boolean.")
+        fpc = cv_fill_cfg.get("frames_per_cell", 1)
+        if isinstance(fpc, bool) or not isinstance(fpc, int) or fpc < 1:
+            raise ConfigError(
+                f"blocks.colvar_fill.frames_per_cell={fpc!r} must be an integer >= 1."
+            )
+        max_add = cv_fill_cfg.get("max_added_frames")
+        if max_add is not None and (
+            isinstance(max_add, bool) or not isinstance(max_add, int) or max_add < 1
+        ):
+            raise ConfigError(
+                f"blocks.colvar_fill.max_added_frames={max_add!r} must be null or an integer >= 1."
+            )
+        strat = str(cv_fill_cfg.get("strategy", "highest_safe_uncertainty")).strip()
+        if strat not in ("highest_safe_uncertainty", "random"):
+            raise ConfigError(
+                f"blocks.colvar_fill.strategy='{strat}' is invalid "
+                "(expected 'highest_safe_uncertainty' or 'random')."
+            )
+        max_u = cv_fill_cfg.get("max_uncertainty")
+        if max_u is not None and (
+            isinstance(max_u, bool) or not isinstance(max_u, (int, float)) or float(max_u) < 0.0
+        ):
+            raise ConfigError(
+                f"blocks.colvar_fill.max_uncertainty={max_u!r} must be null or a non-negative number."
+            )
+        cf_seed = cv_fill_cfg.get("seed", 42)
+        if isinstance(cf_seed, bool) or not isinstance(cf_seed, int):
+            raise ConfigError(f"blocks.colvar_fill.seed={cf_seed!r} must be an integer.")
+        for fname_key in ("out_combined_xyz", "out_added_xyz"):
+            fval = cv_fill_cfg.get(fname_key)
+            if not isinstance(fval, str) or not fval.strip():
+                raise ConfigError(f"blocks.colvar_fill.{fname_key} must be a non-empty string.")
+
     cv_viz_cfg = blocks.get("colvar_viz")
     if cv_viz_cfg:
-        cf = cv_viz_cfg.get("colvar_file", "COLVAR")
-        if not isinstance(cf, str) or not cf.strip():
-            raise ConfigError("transversal.colvar_viz.colvar_file must be a non-empty string.")
-        c_stride = cv_viz_cfg.get("colvar_stride", 1)
-        if isinstance(c_stride, bool) or not isinstance(c_stride, int) or c_stride < 1:
-            raise ConfigError(
-                f"transversal.colvar_viz.colvar_stride={c_stride!r} must be an integer >= 1."
-            )
-        cv_cols = cv_viz_cfg.get("cv_columns")
-        if not isinstance(cv_cols, list) or not cv_cols:
-            raise ConfigError(
-                "transversal.colvar_viz.cv_columns must be a non-empty list of column names or 1-based indices."
-            )
-        for idx, col in enumerate(cv_cols):
-            if isinstance(col, str):
-                if not col.strip():
-                    raise ConfigError(
-                        f"transversal.colvar_viz.cv_columns[{idx}] cannot be empty."
-                    )
-            elif isinstance(col, int) and not isinstance(col, bool):
-                if col < 1:
-                    raise ConfigError(
-                        f"transversal.colvar_viz.cv_columns[{idx}]={col!r} 1-based index must be >= 1."
-                    )
-            else:
-                raise ConfigError(
-                    f"transversal.colvar_viz.cv_columns[{idx}]={col!r} must be a string name or 1-based integer."
-                )
-
-        n_cv = len(cv_cols)
-        n_bins = cv_viz_cfg.get("n_bins", 40)
-        if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
-            raise ConfigError(
-                f"transversal.colvar_viz.n_bins={n_bins!r} must be an integer >= 1."
-            )
-
-        g_spacing = cv_viz_cfg.get("grid_spacing")
-        if g_spacing is not None:
-            if not isinstance(g_spacing, list) or len(g_spacing) != n_cv or any(
-                isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0.0
-                for v in g_spacing
-            ):
-                raise ConfigError(
-                    f"transversal.colvar_viz.grid_spacing={g_spacing!r} must be null or a list of {n_cv} positive numbers."
-                )
-
-        cv_bounds = cv_viz_cfg.get("cv_bounds")
-        if cv_bounds is not None:
-            if not isinstance(cv_bounds, list) or len(cv_bounds) != n_cv:
-                raise ConfigError(
-                    f"transversal.colvar_viz.cv_bounds must be null or a list of {n_cv} [min, max] pairs."
-                )
-            for idx, pair in enumerate(cv_bounds):
-                if (
-                    not isinstance(pair, list)
-                    or len(pair) != 2
-                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pair)
-                    or float(pair[0]) >= float(pair[1])
-                ):
-                    raise ConfigError(
-                        f"transversal.colvar_viz.cv_bounds[{idx}]={pair!r} must be [min, max] with min < max."
-                    )
+        n_cv = _validate_cv_common_fields("transversal.colvar_viz", cv_viz_cfg)
 
         p_pairs = cv_viz_cfg.get("plot_pairs")
         if p_pairs is not None:

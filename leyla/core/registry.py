@@ -8,6 +8,18 @@ MAIN_PIPELINE_ORDER: tuple[str, ...] = (
     "lammps_to_xyz",
     "mace_uncertainty",
     "soap_filter",
+    "colvar_fill",
+    "cp2k_reftraj",
+    "cp2k_to_ase",
+    "mace_training",
+    "model_selection",
+    "model_export",
+)
+
+LEGACY_STEP_ORDER: tuple[str, ...] = (
+    "lammps_to_xyz",
+    "mace_uncertainty",
+    "soap_filter",
     "cp2k_reftraj",
     "cp2k_to_ase",
     "mace_training",
@@ -96,14 +108,13 @@ class BlockRegistry:
         return main_names[start_idx : end_idx + 1]
 
     def resolve_legacy_range(self, start: int, end: int) -> list[str]:
-        """Resolve legacy 1-based step indices (1-8) to canonical block names."""
-        main_names = self.main_pipeline_names()
-        max_step = len(main_names)
+        """Resolve legacy 1-based step indices (1-8) to canonical block names (including optional colvar_fill)."""
+        max_step = len(LEGACY_STEP_ORDER)
         if start < 1 or end < 1 or start > max_step or end > max_step or start > end:
             raise ContractValidationError(
                 f"Invalid step range --start {start} --end {end} (valid range: 1..{max_step})."
             )
-        return main_names[start - 1 : end]
+        return self.resolve_range(LEGACY_STEP_ORDER[start - 1], LEGACY_STEP_ORDER[end - 1])
 
     def _producers_for(self, artifact: str) -> list[str]:
         producers: list[str] = []
@@ -163,6 +174,7 @@ class BlockRegistry:
 
 def get_default_registry() -> BlockRegistry:
     """Build and return the default BlockRegistry containing all built-in LEYLA blocks."""
+    from leyla.blocks.colvar_fill.block import ColvarFillBlock
     from leyla.blocks.colvar_viz.block import ColvarVizBlock
     from leyla.blocks.cp2k_reftraj.block import Cp2kReftrajBlock
     from leyla.blocks.cp2k_to_ase.block import Cp2kToAseBlock
@@ -178,6 +190,7 @@ def get_default_registry() -> BlockRegistry:
     registry.register(LammpsToXyzBlock)
     registry.register(MaceUncertaintyBlock)
     registry.register(SoapFilterBlock)
+    registry.register(ColvarFillBlock)
     registry.register(Cp2kReftrajBlock)
     registry.register(Cp2kToAseBlock)
     registry.register(MaceTrainingBlock)
