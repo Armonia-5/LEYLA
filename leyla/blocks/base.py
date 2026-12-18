@@ -25,6 +25,7 @@ class BlockContext:
     produced_artifacts: dict[str, Path] = field(default_factory=dict)
     dry_run: bool = False
     slurm_runner: SlurmRunner = field(default_factory=SlurmRunner)
+    slurm_dependency: str | None = None
 
 
 @dataclass
@@ -37,6 +38,15 @@ class BlockResult:
     submitted_jobs: list[dict[str, str]]
     dry_run: bool
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def job_ids(self) -> list[str]:
+        """Return ordered non-empty SLURM job IDs submitted by this block."""
+        return [
+            str(entry["job_id"])
+            for entry in self.submitted_jobs
+            if entry.get("job_id")
+        ]
 
 
 class BaseBlock(ABC):

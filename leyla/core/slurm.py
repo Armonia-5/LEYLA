@@ -56,6 +56,8 @@ def render_sbatch_headers(
         lines.append(f"#SBATCH --mail-user={slurm_cfg['mail_user']}")
     if slurm_cfg.get("mail_type"):
         lines.append(f"#SBATCH --mail-type={slurm_cfg['mail_type']}")
+    if slurm_cfg.get("signal"):
+        lines.append(f"#SBATCH --signal={slurm_cfg['signal']}")
 
     return "\n".join(lines)
 
@@ -119,19 +121,29 @@ class SlurmRunner:
         job_file: str | Path,
         work_dir: str | Path,
         dry_run: bool = False,
+        dependency: str | None = None,
     ) -> str:
         """Submit a SLURM script via sbatch (or log and return synthetic ID in dry-run)."""
         job_name = Path(job_file).name
         work_path = Path(work_dir)
+        dep_flag = f"--dependency={dependency} " if dependency else ""
 
         if dry_run:
-            log(f"[DRY-RUN] Would submit: sbatch {job_name} (cwd={to_posix_path(work_path)})")
+            log(
+                f"[DRY-RUN] Would submit: sbatch {dep_flag}{job_name} "
+                f"(cwd={to_posix_path(work_path)})"
+            )
             return f"DRYRUN:{work_path.name}/{job_name}"
 
-        log(f"Submitting job '{job_name}' in folder {work_path}...")
+        cmd = ["sbatch"]
+        if dependency:
+            cmd.append(f"--dependency={dependency}")
+        cmd.append(job_name)
+
+        log(f"Submitting job '{job_name}' in folder {work_path} ({' '.join(cmd)})...")
         try:
             res = subprocess.run(
-                ["sbatch", job_name],
+                cmd,
                 cwd=str(work_path),
                 capture_output=True,
                 text=True,

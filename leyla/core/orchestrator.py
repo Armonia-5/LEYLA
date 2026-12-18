@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from leyla.blocks.base import BlockContext, BlockResult, format_artifact_summary
 from leyla.core.registry import BlockRegistry
 from leyla.core.slurm import SlurmRunner
 from leyla.core.utils import log, to_posix_path
+
+
+def format_afterok_dependency(job_ids: Sequence[str]) -> str | None:
+    """Format an SLURM --dependency=afterok:<id0>:<id1>... expression from job IDs."""
+    valid = [str(jid).strip() for jid in job_ids if jid is not None and str(jid).strip()]
+    if not valid:
+        return None
+    return "afterok:" + ":".join(valid)
 
 
 class PipelineOrchestrator:
@@ -87,13 +95,15 @@ class PipelineOrchestrator:
                     f"Missing upstream input(s) for starting block '{first_block.name}': {missing_desc}"
                 )
 
-        # 3. Execute blocks sequentially, propagating produced artifacts
+        # 3. Execute blocks sequentially, propagating produced artifacts & multi-job dependencies
         produced: dict[str, Path] = dict(initial_inputs or {})
         results: list[BlockResult] = []
+        prev_job_ids: list[str] = []
 
         for idx, name in enumerate(block_names):
             block = self.registry.get(name)
             work_dir = self._resolve_work_dir(block.name, block.default_dirname, work_dirs)
+            dep_str = format_afterok_dependency(prev_job_ids)
             ctx = BlockContext(
                 config=self.config,
                 root_dir=self.root_dir,
@@ -104,11 +114,13 @@ class PipelineOrchestrator:
                 produced_artifacts=dict(produced),
                 dry_run=self.dry_run,
                 slurm_runner=self.slurm_runner,
+                slurm_dependency=dep_str,
             )
 
             result = block.run(ctx)
             results.append(result)
             produced.update(result.artifacts)
+            prev_job_ids = result.job_ids
 
         if self.dry_run:
             self._print_dry_run_summary(results)

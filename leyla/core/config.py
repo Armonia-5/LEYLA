@@ -153,6 +153,19 @@ DEFAULT_SOAP_FILTER_DEFAULTS: dict[str, Any] = {
     "verbose_kernels": False,
 }
 
+DEFAULT_CP2K_REFTRAJ_DEFAULTS: dict[str, Any] = {
+    "n_chunks": 1,
+    "max_frames_per_chunk": None,
+    "reorder_by_orig_frame_index": False,
+    "auto_resubmit_on_timeout": False,
+    "walltime_signal_sec": 300,
+    "max_walltime_resubmits": 3,
+}
+
+DEFAULT_CP2K_TO_ASE_DEFAULTS: dict[str, Any] = {
+    "allow_partial_chunks": False,
+}
+
 DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
     "dirname": "MAE_EVAL",
     "test_set": {
@@ -306,8 +319,15 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
         for sk, sv in DEFAULT_SOAP_FILTER_DEFAULTS.items():
             blocks["soap_filter"].setdefault(sk, copy.deepcopy(sv))
 
-    # Ensure cp2k_to_ase outlier_filter defaults are populated (disabled by default for V1 parity)
+    # Ensure cp2k_reftraj Spec 7 chunking defaults are populated while preserving V1 parity
+    if "cp2k_reftraj" in blocks and isinstance(blocks["cp2k_reftraj"], dict):
+        for rk, rv in DEFAULT_CP2K_REFTRAJ_DEFAULTS.items():
+            blocks["cp2k_reftraj"].setdefault(rk, copy.deepcopy(rv))
+
+    # Ensure cp2k_to_ase outlier_filter & Spec 7 defaults are populated (disabled by default for V1 parity)
     if "cp2k_to_ase" in blocks and isinstance(blocks["cp2k_to_ase"], dict):
+        for ck, cv in DEFAULT_CP2K_TO_ASE_DEFAULTS.items():
+            blocks["cp2k_to_ase"].setdefault(ck, copy.deepcopy(cv))
         of_cfg = blocks["cp2k_to_ase"].get("outlier_filter")
         merged_of = copy.deepcopy(DEFAULT_OUTLIER_FILTER_CONFIG)
         if isinstance(of_cfg, dict):
@@ -497,7 +517,38 @@ def validate_config(cfg: dict[str, Any]) -> None:
                         f"blocks.soap_filter.box_size={bs!r} must be 'from_file', null, or a 3x3 numeric matrix."
                     )
 
+    cp2k_reftraj_cfg = blocks.get("cp2k_reftraj")
+    if cp2k_reftraj_cfg:
+        n_chunks = cp2k_reftraj_cfg.get("n_chunks", 1)
+        if isinstance(n_chunks, bool) or not isinstance(n_chunks, int) or n_chunks < 1:
+            raise ConfigError(
+                f"blocks.cp2k_reftraj.n_chunks={n_chunks!r} must be an integer >= 1."
+            )
+        max_fpc = cp2k_reftraj_cfg.get("max_frames_per_chunk")
+        if max_fpc is not None and (
+            isinstance(max_fpc, bool) or not isinstance(max_fpc, int) or max_fpc < 1
+        ):
+            raise ConfigError(
+                f"blocks.cp2k_reftraj.max_frames_per_chunk={max_fpc!r} must be null or an integer >= 1."
+            )
+        for bool_k in ("reorder_by_orig_frame_index", "auto_resubmit_on_timeout"):
+            if bool_k in cp2k_reftraj_cfg and not isinstance(cp2k_reftraj_cfg[bool_k], bool):
+                raise ConfigError(f"blocks.cp2k_reftraj.{bool_k} must be a boolean.")
+        wsig = cp2k_reftraj_cfg.get("walltime_signal_sec", 300)
+        if isinstance(wsig, bool) or not isinstance(wsig, int) or wsig < 30:
+            raise ConfigError(
+                f"blocks.cp2k_reftraj.walltime_signal_sec={wsig!r} must be an integer >= 30."
+            )
+        mres = cp2k_reftraj_cfg.get("max_walltime_resubmits", 3)
+        if isinstance(mres, bool) or not isinstance(mres, int) or mres < 0:
+            raise ConfigError(
+                f"blocks.cp2k_reftraj.max_walltime_resubmits={mres!r} must be an integer >= 0."
+            )
+
     cp2k_to_ase_cfg = blocks.get("cp2k_to_ase")
+    if cp2k_to_ase_cfg and "allow_partial_chunks" in cp2k_to_ase_cfg:
+        if not isinstance(cp2k_to_ase_cfg["allow_partial_chunks"], bool):
+            raise ConfigError("blocks.cp2k_to_ase.allow_partial_chunks must be a boolean.")
     if cp2k_to_ase_cfg and "outlier_filter" in cp2k_to_ase_cfg:
         of_cfg = cp2k_to_ase_cfg["outlier_filter"]
         if not isinstance(of_cfg, dict):

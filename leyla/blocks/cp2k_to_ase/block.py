@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from leyla.blocks.base import BaseBlock, BlockContext, BlockResult
+from leyla.blocks.cp2k_reftraj.chunking import load_chunk_status, load_chunks_manifest
 from leyla.core.slurm import render_slurm_script, write_slurm_script
 from leyla.core.utils import ensure_dir, log, natural_sort_key, safe_symlink
 
@@ -19,6 +20,8 @@ def is_needed_cp2k_file(
     """Return True if a CP2K directory file is required for cp2k_to_ase conversion/NPT."""
     if filename == "leyla_config.yaml":
         return False
+    if filename in ("chunks_manifest.json", "chunk_status.json", "skipped_frames.txt"):
+        return True
     if filename.endswith(".ener"):
         return True
     if filename.endswith("-pos-1.xyz"):
@@ -36,13 +39,48 @@ def is_needed_cp2k_file(
     return False
 
 
+def validate_chunks_completeness(
+    cp2k_dir: Path,
+    allow_partial_chunks: bool = False,
+) -> list[str]:
+    """Verify every chunk in a multi-chunk chunks_manifest.json is COMPLETED."""
+    manifest = load_chunks_manifest(cp2k_dir)
+    if not manifest:
+        return []
+    chunks = manifest.get("chunks", [])
+    if len(chunks) <= 1:
+        return []
+
+    incomplete: list[str] = []
+    for ch in chunks:
+        chunk_id = str(ch["chunk_id"])
+        rel_dir = str(ch.get("rel_dir", chunk_id))
+        c_dir = cp2k_dir if rel_dir == "." else (cp2k_dir / rel_dir)
+        status_info = load_chunk_status(c_dir)
+        st = str((status_info or {}).get("status", "UNKNOWN")).upper()
+        if st != "COMPLETED":
+            incomplete.append(f"{chunk_id} (status={st})")
+
+    if incomplete:
+        msg = (
+            f"Incomplete cp2k_reftraj chunk(s) detected in '{cp2k_dir}': "
+            f"{', '.join(incomplete)}."
+        )
+        if not allow_partial_chunks:
+            raise RuntimeError(
+                f"{msg} Set blocks.cp2k_to_ase.allow_partial_chunks: true to force partial merge."
+            )
+        log(f"[WARNING] {msg} Proceeding due to allow_partial_chunks=true.", "WARNING")
+    return incomplete
+
+
 def stage_cp2k_directory_selective(
     src_dir: Path,
     dst_dir: Path,
     cp2k_output_name: str = "output",
     files_to_keep: Iterable[str] = (),
 ) -> list[Path]:
-    """Selectively link only essential CP2K files from src_dir (read-only) into dst_dir."""
+    """Selectively link only essential CP2K files from src_dir (including chunk_* and run_*) into dst_dir."""
     keep_set = set(files_to_keep)
     ensure_dir(dst_dir)
     staged: list[Path] = []
@@ -67,11 +105,26 @@ def stage_cp2k_directory_selective(
     for run_name in run_dirs:
         _link_dir_files(src_dir / run_name, dst_dir / run_name)
 
+    chunk_dirs = sorted(
+        [d for d in os.listdir(src_dir) if (src_dir / d).is_dir() and d.startswith("chunk_")],
+        key=natural_sort_key,
+    )
+    for chunk_name in chunk_dirs:
+        c_src = src_dir / chunk_name
+        c_dst = dst_dir / chunk_name
+        _link_dir_files(c_src, c_dst)
+        sub_runs = sorted(
+            [d for d in os.listdir(c_src) if (c_src / d).is_dir() and d.startswith("run_")],
+            key=natural_sort_key,
+        )
+        for run_name in sub_runs:
+            _link_dir_files(c_src / run_name, c_dst / run_name)
+
     return staged
 
 
 class Cp2kToAseBlock(BaseBlock):
-    """Converts CP2K REFTRAJ outputs (including run_* restarts) into labeled extxyz."""
+    """Converts CP2K REFTRAJ outputs (including multi-chunk and run_* restarts) into labeled extxyz."""
 
     name = "cp2k_to_ase"
     category = "main"
@@ -102,8 +155,17 @@ class Cp2kToAseBlock(BaseBlock):
         cp2k_dir = self._resolve_cp2k_dir(ctx)
         cp2k_output_name = str(blk_cfg.get("cp2k_output_name", "output"))
         files_to_keep = blk_cfg.get("files_to_keep", [])
+        allow_partial = bool(blk_cfg.get("allow_partial_chunks", False))
 
         if cp2k_dir.exists():
+            try:
+                validate_chunks_completeness(cp2k_dir, allow_partial_chunks=allow_partial)
+            except RuntimeError as exc:
+                if ctx.dry_run:
+                    log(f"[DRY-RUN] [WARNING] {exc}", "WARNING")
+                else:
+                    raise
+
             stage_cp2k_directory_selective(
                 src_dir=cp2k_dir,
                 dst_dir=work_dir,
@@ -133,7 +195,12 @@ class Cp2kToAseBlock(BaseBlock):
             )
             write_slurm_script(script_path, script_content)
 
-        job_id = ctx.slurm_runner.submit_job(script_name, work_dir, dry_run=ctx.dry_run)
+        job_id = ctx.slurm_runner.submit_job(
+            script_name,
+            work_dir,
+            dry_run=ctx.dry_run,
+            dependency=ctx.slurm_dependency,
+        )
         ctx.slurm_runner.wait_for_jobs({job_id: "Step 5 - Conversion"}, dry_run=ctx.dry_run)
 
         final_output = blk_cfg.get("final_output_name", "all_data_active_learning.extxyz")

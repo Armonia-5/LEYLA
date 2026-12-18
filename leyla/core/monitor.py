@@ -10,6 +10,7 @@ import re
 import subprocess
 from typing import Any
 
+from leyla.blocks.cp2k_reftraj.chunking import load_chunk_status, load_chunks_manifest
 from leyla.blocks.cp2k_to_ase.worker import extract_project_name
 from leyla.core.utils import natural_sort_key, to_posix_path
 
@@ -253,44 +254,33 @@ def _count_ener_steps(ener_path: Path) -> int:
     return max(0, lines - 1)
 
 
-def inspect_cp2k_reftraj(
-    cfg: dict[str, Any],
-    root_dir: str | Path,
-    squeue_jobs: dict[str, dict[str, str]] | None = None,
+def _count_skipped_frames(unit_dir: Path) -> int:
+    skipped_path = unit_dir / "skipped_frames.txt"
+    if not skipped_path.is_file():
+        return 0
+    with open(skipped_path, "r", encoding="utf-8", errors="replace") as handle:
+        return sum(1 for line in handle if line.strip())
+
+
+def _inspect_reftraj_unit(
+    unit_dir: Path,
+    inp_name: str,
+    cp2k_out_name: str,
+    expected_total: int | None = None,
+    squeue_state: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect CP2K REFTRAJ root and `run_*` directories."""
-    r_dir = Path(root_dir)
-    ref_cfg = cfg.get("blocks", {}).get("cp2k_reftraj", {})
-    if not ref_cfg:
-        return {"configured": False}
-
-    ref_dir = r_dir / ref_cfg.get("dirname", "04_REFTRAJ")
-    inp_name = ref_cfg.get("inp_file", "intermediate_reftraj.inp")
-    job_name = str(ref_cfg.get("slurm", {}).get("job_name", "reftraj"))
-    sq_info = (squeue_jobs or {}).get(job_name)
-
-    if not ref_dir.exists():
-        return {
-            "configured": True,
-            "reftraj_dir": to_posix_path(ref_dir),
-            "status": "NOT_STARTED",
-            "squeue_state": sq_info["state"] if sq_info else None,
-            "max_done_snap": 0,
-            "total_snaps": None,
-            "percent_done": 0.0,
-            "restart_count": 0,
-            "sec_per_snap": None,
-            "eta_sec": None,
-        }
-
-    run_dirs = sorted(
-        [d for d in os.listdir(ref_dir) if (ref_dir / d).is_dir() and d.startswith("run_")],
-        key=natural_sort_key,
+    run_dirs = (
+        sorted(
+            [d for d in os.listdir(unit_dir) if (unit_dir / d).is_dir() and d.startswith("run_")],
+            key=natural_sort_key,
+        )
+        if unit_dir.is_dir()
+        else []
     )
-    all_dirs = [ref_dir] + [ref_dir / d for d in run_dirs]
+    all_dirs = [unit_dir] + [unit_dir / d for d in run_dirs]
 
-    root_inp = ref_dir / inp_name
-    total_snaps: int | None = None
+    root_inp = unit_dir / inp_name
+    total_snaps: int | None = expected_total
     if root_inp.is_file():
         m_last = _LAST_SNAP_RE.search(root_inp.read_text(encoding="utf-8", errors="replace"))
         if m_last:
@@ -300,55 +290,67 @@ def inspect_cp2k_reftraj(
     total_completed_steps = 0
     ener_mtimes: list[float] = []
 
-    for dpath in all_dirs:
-        proj = extract_project_name(dpath, inp_file=inp_name)
-        inp_candidate = dpath / inp_name
-        if not inp_candidate.is_file():
-            inps = sorted(dpath.glob("*.inp"))
-            inp_candidate = inps[0] if inps else inp_candidate
+    if unit_dir.is_dir():
+        for dpath in all_dirs:
+            proj = extract_project_name(dpath, inp_file=inp_name)
+            inp_candidate = dpath / inp_name
+            if not inp_candidate.is_file():
+                inps = sorted(dpath.glob("*.inp"))
+                inp_candidate = inps[0] if inps else inp_candidate
 
-        first_snap = 1
-        if inp_candidate.is_file():
-            m_first = _FIRST_SNAP_RE.search(inp_candidate.read_text(encoding="utf-8", errors="replace"))
-            if m_first:
-                first_snap = int(m_first.group(1))
+            first_snap = 1
+            if inp_candidate.is_file():
+                m_first = _FIRST_SNAP_RE.search(
+                    inp_candidate.read_text(encoding="utf-8", errors="replace")
+                )
+                if m_first:
+                    first_snap = int(m_first.group(1))
 
-        if proj:
-            ener_path = dpath / f"{proj}-1.ener"
-        else:
-            eners = sorted(dpath.glob("*-1.ener"))
-            ener_path = eners[0] if eners else (dpath / "missing.ener")
+            if proj:
+                ener_path = dpath / f"{proj}-1.ener"
+            else:
+                eners = sorted(dpath.glob("*-1.ener"))
+                ener_path = eners[0] if eners else (dpath / "missing.ener")
 
-        steps = _count_ener_steps(ener_path)
-        if steps > 0:
-            total_completed_steps += steps
-            last_in_dir = first_snap + steps - 1
-            if last_in_dir > max_done_snap:
-                max_done_snap = last_in_dir
-            ener_mtimes.append(ener_path.stat().st_mtime)
+            steps = _count_ener_steps(ener_path)
+            if steps > 0:
+                total_completed_steps += steps
+                last_in_dir = first_snap + steps - 1
+                if last_in_dir > max_done_snap:
+                    max_done_snap = last_in_dir
+                ener_mtimes.append(ener_path.stat().st_mtime)
+
+    status_info = load_chunk_status(unit_dir) if unit_dir.is_dir() else None
+    skipped_count = _count_skipped_frames(unit_dir)
+    if status_info and status_info.get("skipped_count") is not None:
+        skipped_count = max(skipped_count, int(status_info["skipped_count"]))
+    if status_info and status_info.get("max_done_snap") is not None:
+        max_done_snap = max(max_done_snap, int(status_info["max_done_snap"]))
+    if total_snaps is None and status_info and status_info.get("last_snapshot"):
+        total_snaps = int(status_info["last_snapshot"])
 
     if total_snaps is not None and total_snaps > 0:
         percent_done = min(100.0, (max_done_snap / total_snaps) * 100.0)
     else:
         percent_done = 0.0
 
-    # Check completion flag in cp2k output or max_done_snap >= total_snaps
-    cp2k_out_name = str(ref_cfg.get("slurm", {}).get("output", "cp2k.out"))
-    cp2k_out = ref_dir / cp2k_out_name
+    cp2k_out = unit_dir / cp2k_out_name
     completed_marker = False
     if cp2k_out.is_file():
         txt = cp2k_out.read_text(encoding="utf-8", errors="replace")
         if "Automation script completed successfully." in txt:
             completed_marker = True
 
-    if total_snaps is not None and max_done_snap >= total_snaps:
-        status = "DONE"
+    if status_info and status_info.get("status"):
+        raw_status = str(status_info["status"]).upper()
+    elif total_snaps is not None and max_done_snap >= total_snaps:
+        raw_status = "COMPLETED"
     elif completed_marker and max_done_snap > 0:
-        status = "DONE"
-    elif max_done_snap > 0 or (ref_dir / "output").exists():
-        status = "RUNNING"
+        raw_status = "COMPLETED"
+    elif max_done_snap > 0 or (unit_dir / "output").exists():
+        raw_status = "RUNNING"
     else:
-        status = "NOT_STARTED"
+        raw_status = "NOT_STARTED"
 
     sec_per_snap: float | None = None
     eta_sec: float | None = None
@@ -356,22 +358,173 @@ def inspect_cp2k_reftraj(
         span = max(ener_mtimes) - min(ener_mtimes)
         if span > 0:
             sec_per_snap = span / total_completed_steps
-            if status == "RUNNING" and total_snaps is not None:
+            if raw_status == "RUNNING" and total_snaps is not None:
                 eta_sec = max(0, total_snaps - max_done_snap) * sec_per_snap
-    elif status == "DONE":
+    elif raw_status in ("COMPLETED", "DONE"):
         eta_sec = 0.0
 
     return {
-        "configured": True,
-        "reftraj_dir": to_posix_path(ref_dir),
-        "status": status,
-        "squeue_state": sq_info["state"] if sq_info else None,
+        "raw_status": raw_status,
+        "squeue_state": squeue_state,
         "max_done_snap": max_done_snap,
         "total_snaps": total_snaps,
         "percent_done": percent_done,
         "restart_count": len(run_dirs),
+        "skipped_count": skipped_count,
         "sec_per_snap": sec_per_snap,
         "eta_sec": eta_sec,
+    }
+
+
+def inspect_cp2k_reftraj(
+    cfg: dict[str, Any],
+    root_dir: str | Path,
+    squeue_jobs: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Inspect CP2K REFTRAJ (single-chunk or parallel chunk_*) directories."""
+    r_dir = Path(root_dir)
+    ref_cfg = cfg.get("blocks", {}).get("cp2k_reftraj", {})
+    if not ref_cfg:
+        return {"configured": False}
+
+    ref_dir = r_dir / ref_cfg.get("dirname", "04_REFTRAJ")
+    inp_name = ref_cfg.get("inp_file", "intermediate_reftraj.inp")
+    cp2k_out_name = str(ref_cfg.get("slurm", {}).get("output", "cp2k.out"))
+    base_job_name = str(ref_cfg.get("slurm", {}).get("job_name", "reftraj"))
+    sq_info = (squeue_jobs or {}).get(base_job_name)
+
+    if not ref_dir.exists():
+        return {
+            "configured": True,
+            "chunk_mode": "single",
+            "n_chunks": 1,
+            "chunks": [],
+            "reftraj_dir": to_posix_path(ref_dir),
+            "status": "NOT_STARTED",
+            "squeue_state": sq_info["state"] if sq_info else None,
+            "max_done_snap": 0,
+            "total_snaps": None,
+            "percent_done": 0.0,
+            "restart_count": 0,
+            "skipped_count": 0,
+            "sec_per_snap": None,
+            "eta_sec": None,
+        }
+
+    manifest = load_chunks_manifest(ref_dir)
+    manifest_chunks = (manifest or {}).get("chunks", [])
+    disk_chunk_dirs = sorted(
+        [d for d in os.listdir(ref_dir) if (ref_dir / d).is_dir() and d.startswith("chunk_")],
+        key=natural_sort_key,
+    )
+
+    is_multi = (len(manifest_chunks) > 1) or bool(disk_chunk_dirs)
+    if not is_multi:
+        unit = _inspect_reftraj_unit(
+            ref_dir,
+            inp_name=inp_name,
+            cp2k_out_name=cp2k_out_name,
+            squeue_state=sq_info["state"] if sq_info else None,
+        )
+        single_status = "DONE" if unit["raw_status"] == "COMPLETED" else unit["raw_status"]
+        return {
+            "configured": True,
+            "chunk_mode": "single",
+            "n_chunks": 1,
+            "chunks": [],
+            "reftraj_dir": to_posix_path(ref_dir),
+            "status": single_status,
+            "squeue_state": unit["squeue_state"],
+            "max_done_snap": unit["max_done_snap"],
+            "total_snaps": unit["total_snaps"],
+            "percent_done": unit["percent_done"],
+            "restart_count": unit["restart_count"],
+            "skipped_count": unit["skipped_count"],
+            "sec_per_snap": unit["sec_per_snap"],
+            "eta_sec": unit["eta_sec"],
+        }
+
+    # Multi-chunk inspection
+    chunk_specs: list[tuple[str, Path, int | None]] = []
+    if len(manifest_chunks) > 1:
+        for ch in manifest_chunks:
+            cid = str(ch["chunk_id"])
+            rel = str(ch.get("rel_dir", cid))
+            exp_tot = int(ch["n_frames"]) if ch.get("n_frames") is not None else None
+            chunk_specs.append((cid, ref_dir / rel, exp_tot))
+    else:
+        for cname in disk_chunk_dirs:
+            chunk_specs.append((cname, ref_dir / cname, None))
+
+    chunk_rows: list[dict[str, Any]] = []
+    total_done = 0
+    total_snaps_sum = 0
+    has_unknown_total = False
+    total_restarts = 0
+    total_skipped = 0
+    statuses: list[str] = []
+
+    for cid, cdir, exp_tot in chunk_specs:
+        c_sq = (squeue_jobs or {}).get(f"{base_job_name}_{cid}")
+        unit = _inspect_reftraj_unit(
+            cdir,
+            inp_name=inp_name,
+            cp2k_out_name=cp2k_out_name,
+            expected_total=exp_tot,
+            squeue_state=c_sq["state"] if c_sq else None,
+        )
+        total_done += int(unit["max_done_snap"])
+        if unit["total_snaps"] is not None:
+            total_snaps_sum += int(unit["total_snaps"])
+        else:
+            has_unknown_total = True
+        total_restarts += int(unit["restart_count"])
+        total_skipped += int(unit["skipped_count"])
+        statuses.append(unit["raw_status"])
+        chunk_rows.append(
+            {
+                "chunk_id": cid,
+                "rel_dir": cid,
+                "status": unit["raw_status"],
+                "squeue_state": unit["squeue_state"],
+                "done_snaps": unit["max_done_snap"],
+                "total_snaps": unit["total_snaps"],
+                "percent_done": unit["percent_done"],
+                "restart_count": unit["restart_count"],
+                "skipped_count": unit["skipped_count"],
+            }
+        )
+
+    eff_total = None if has_unknown_total else total_snaps_sum
+    agg_pct = min(100.0, (total_done / eff_total) * 100.0) if eff_total else 0.0
+    if statuses and all(s == "COMPLETED" for s in statuses):
+        agg_status = "DONE"
+    elif any(s == "FAILED_FATAL" for s in statuses):
+        agg_status = "FAILED_FATAL"
+    elif any(s == "RUNNING" or s == "RESUBMITTED" for s in statuses):
+        agg_status = "RUNNING"
+    elif any(s == "TIMED_OUT_PARTIAL" for s in statuses):
+        agg_status = "TIMED_OUT_PARTIAL"
+    elif any(s == "COMPLETED" for s in statuses):
+        agg_status = "RUNNING"
+    else:
+        agg_status = "NOT_STARTED"
+
+    return {
+        "configured": True,
+        "chunk_mode": "multi",
+        "n_chunks": len(chunk_rows),
+        "chunks": chunk_rows,
+        "reftraj_dir": to_posix_path(ref_dir),
+        "status": agg_status,
+        "squeue_state": None,
+        "max_done_snap": total_done,
+        "total_snaps": eff_total,
+        "percent_done": agg_pct,
+        "restart_count": total_restarts,
+        "skipped_count": total_skipped,
+        "sec_per_snap": None,
+        "eta_sec": None,
     }
 
 
@@ -432,17 +585,45 @@ def format_monitor_report(snapshot: dict[str, Any]) -> str:
 
     ref = snapshot.get("cp2k_reftraj")
     if ref and ref.get("configured"):
-        tot_lbl = str(ref["total_snaps"]) if ref["total_snaps"] is not None else "?"
-        status_lbl = ref["status"] + (f" ({ref['squeue_state']})" if ref["squeue_state"] else "")
-        rate_lbl = f"{ref['sec_per_snap']:.2f} s/snap" if ref["sec_per_snap"] is not None else "-"
-        eta_lbl = format_duration(ref["eta_sec"])
-        lines.append("[CP2K REFTRAJ]")
-        lines.append(
-            f"  Status: {status_lbl} | Progress: {ref['max_done_snap']}/{tot_lbl} "
-            f"({ref['percent_done']:.1f}%) | Restarts (run_*): {ref['restart_count']} | "
-            f"Speed: {rate_lbl} | ETA: {eta_lbl}"
-        )
-        lines.append("")
+        if ref.get("chunk_mode") == "multi" and ref.get("chunks"):
+            lines.append(
+                f"[CP2K REFTRAJ] chunks={ref['n_chunks']} | overall={ref['status']}"
+            )
+            lines.append(
+                f"{'Chunk':<14}{'Status':<22}{'Done/Total':<14}{'%':>8}  {'Restarts':>8}  {'Skipped':>8}"
+            )
+            lines.append("-" * 78)
+            for ch in ref["chunks"]:
+                c_tot = str(ch["total_snaps"]) if ch["total_snaps"] is not None else "?"
+                c_st = ch["status"] + (f" ({ch['squeue_state']})" if ch["squeue_state"] else "")
+                c_prog = f"{ch['done_snaps']}/{c_tot}"
+                lines.append(
+                    f"{ch['chunk_id']:<14}{c_st:<22}{c_prog:<14}"
+                    f"{ch['percent_done']:>7.1f}%  {ch['restart_count']:>8d}  {ch['skipped_count']:>8d}"
+                )
+            lines.append("-" * 78)
+            tot_lbl = str(ref["total_snaps"]) if ref["total_snaps"] is not None else "?"
+            tot_prog = f"{ref['max_done_snap']}/{tot_lbl}"
+            lines.append(
+                f"{'TOTAL':<14}{ref['status']:<22}{tot_prog:<14}"
+                f"{ref['percent_done']:>7.1f}%  {ref['restart_count']:>8d}  {ref['skipped_count']:>8d}"
+            )
+            lines.append("")
+        else:
+            tot_lbl = str(ref["total_snaps"]) if ref["total_snaps"] is not None else "?"
+            status_lbl = ref["status"] + (f" ({ref['squeue_state']})" if ref["squeue_state"] else "")
+            rate_lbl = f"{ref['sec_per_snap']:.2f} s/snap" if ref["sec_per_snap"] is not None else "-"
+            eta_lbl = format_duration(ref["eta_sec"])
+            skipped_str = (
+                f" | Skipped: {ref['skipped_count']}" if ref.get("skipped_count") else ""
+            )
+            lines.append("[CP2K REFTRAJ]")
+            lines.append(
+                f"  Status: {status_lbl} | Progress: {ref['max_done_snap']}/{tot_lbl} "
+                f"({ref['percent_done']:.1f}%) | Restarts (run_*): {ref['restart_count']}"
+                f"{skipped_str} | Speed: {rate_lbl} | ETA: {eta_lbl}"
+            )
+            lines.append("")
 
     lines.append("==========================================================================================")
     return "\n".join(lines)

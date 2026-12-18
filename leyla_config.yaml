@@ -162,6 +162,13 @@ blocks:
     modules:
       - "profile/chem-phys"
       - "cp2k/2024.1--intel-oneapi-mpi--2021.10.0--intel--2021.10.0"
+    # Parallel Chunking & Walltime Resilience (Spec 7; n_chunks: 1 preserves exact V1 mode)
+    n_chunks: 1                         # 1 = single job (V1 mode); >1 = M parallel contiguous chunks
+    max_frames_per_chunk: null          # Alternative to n_chunks: e.g. 50 sets M = ceil(N / 50)
+    reorder_by_orig_frame_index: false  # true = sort by orig_frame_index before splitting (keeps .wfn continuity after FPS)
+    auto_resubmit_on_timeout: false     # true = trap SIGTERM via --signal=B:TERM and auto-resubmit pending chunk
+    walltime_signal_sec: 300            # SLURM pre-timeout warning signal seconds (used if auto_resubmit_on_timeout: true)
+    max_walltime_resubmits: 3           # Maximum timeout auto-resubmits per chunk
     slurm:
       profile: "cpu_dcgp"
       ntasks: 112
@@ -179,6 +186,7 @@ blocks:
     dirname: "05_XYZ_TO_ASE"
     final_output_name: "all_data_active_learning.extxyz"
     cp2k_output_name: "output"
+    allow_partial_chunks: false         # false = fail merge if any parallel cp2k_reftraj chunk is not COMPLETED
     files_to_keep:
       - "cha_MD-pos-1.xyz"
       - "cha_MD-forces-frc-1.xyz"

@@ -1,4 +1,4 @@
-"""Worker script for natural-ordered CP2K -> ASE conversion, property renaming, and merging."""
+"""Worker script for natural-ordered CP2K -> ASE conversion, metadata reattachment, and merging."""
 
 from __future__ import annotations
 
@@ -9,9 +9,13 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from leyla.blocks.cp2k_reftraj.chunking import load_chunks_manifest
+from leyla.blocks.cp2k_to_ase.block import validate_chunks_completeness
 from leyla.blocks.cp2k_to_ase.outlier_filter import run_outlier_filter
 from leyla.core.config import load_config
 from leyla.core.utils import natural_sort_key
+
+_FIRST_SNAP_RE = re.compile(r"^\s*FIRST_SNAPSHOT\s+(\d+)", re.IGNORECASE | re.MULTILINE)
 
 
 def extract_project_name(dir_path: str | Path, inp_file: str | None = None) -> str | None:
@@ -36,6 +40,49 @@ def extract_project_name(dir_path: str | Path, inp_file: str | None = None) -> s
                     if len(parts) >= 2:
                         return parts[1]
     return None
+
+
+def extract_first_snapshot(dir_path: str | Path, inp_file: str | None = None) -> int:
+    """Extract integer FIRST_SNAPSHOT from dir_path's .inp file (default 1)."""
+    dpath = Path(dir_path)
+    candidates: list[Path] = []
+    if inp_file:
+        candidates.append(dpath / inp_file)
+    candidates.append(dpath / "intermediate_reftraj.inp")
+    candidates.extend(sorted(dpath.glob("*.inp")))
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen or not candidate.is_file():
+            continue
+        seen.add(candidate)
+        text = candidate.read_text(encoding="utf-8", errors="replace")
+        match = _FIRST_SNAP_RE.search(text)
+        if match:
+            return int(match.group(1))
+    return 1
+
+
+def count_ener_steps(dir_path: str | Path, inp_file: str | None = None) -> int:
+    """Count completed energy rows in dir_path's *-1.ener file (treats empty/#-only header as 0)."""
+    dpath = Path(dir_path)
+    proj = extract_project_name(dpath, inp_file=inp_file)
+    if proj:
+        ener_path = dpath / f"{proj}-1.ener"
+    else:
+        eners = sorted(dpath.glob("*-1.ener"))
+        ener_path = eners[0] if eners else (dpath / "missing.ener")
+
+    if not ener_path.is_file():
+        return 0
+    lines = [
+        ln for ln in ener_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+    ]
+    if not lines:
+        return 0
+    if lines[0].lstrip().startswith("#"):
+        return max(0, len(lines) - 1)
+    return len(lines)
 
 
 def check_cp2k_outputs(
@@ -96,6 +143,67 @@ def rename_extxyz_properties(filepath: str | Path) -> None:
     os.replace(temp_filepath, fpath)
 
 
+def _upsert_extxyz_header_kv(header: str, key: str, value: str) -> str:
+    stripped = header.rstrip("\r\n")
+    pattern = re.compile(rf'(?<!\S){re.escape(key)}=(?:"[^"]*"|\'[^\']*\'|\S+)')
+    replacement = f"{key}={value}"
+    if pattern.search(stripped):
+        return pattern.sub(replacement, stripped, count=1) + "\n"
+    return (f"{stripped} {replacement}".strip()) + "\n"
+
+
+def attach_frame_metadata_to_extxyz(
+    extxyz_path: str | Path,
+    first_snapshot: int,
+    chunk_frames_by_snap: dict[int, dict[str, Any]],
+) -> int:
+    """Reattach exact orig_frame_index & uncertainty onto converted extxyz headers by local_snap."""
+    fpath = Path(extxyz_path)
+    if not fpath.is_file() or not chunk_frames_by_snap:
+        return 0
+
+    temp_path = fpath.with_name(fpath.name + ".meta.tmp")
+    frame_idx = 0
+    with open(fpath, "r", encoding="utf-8") as infile, open(
+        temp_path, "w", encoding="utf-8", newline="\n"
+    ) as outfile:
+        while True:
+            n_line = infile.readline()
+            if not n_line:
+                break
+            outfile.write(n_line)
+            n_str = n_line.strip()
+            if not n_str.isdigit():
+                continue
+            n_atoms = int(n_str)
+            header = infile.readline()
+            if not header:
+                break
+
+            local_snap = int(first_snapshot) + frame_idx
+            meta = chunk_frames_by_snap.get(local_snap)
+            new_header = header
+            if meta is not None:
+                if meta.get("orig_frame_index") is not None:
+                    new_header = _upsert_extxyz_header_kv(
+                        new_header, "orig_frame_index", str(int(meta["orig_frame_index"]))
+                    )
+                if meta.get("uncertainty") is not None:
+                    new_header = _upsert_extxyz_header_kv(
+                        new_header, "uncertainty", f"{float(meta['uncertainty']):.8g}"
+                    )
+            outfile.write(new_header)
+            for _ in range(n_atoms):
+                atom_line = infile.readline()
+                if not atom_line:
+                    break
+                outfile.write(atom_line)
+            frame_idx += 1
+
+    os.replace(temp_path, fpath)
+    return frame_idx
+
+
 def _cleanup_directory(
     dpath: Path,
     files_to_keep: set[str],
@@ -112,15 +220,55 @@ def _cleanup_directory(
                 item.endswith(".ener")
                 or item.endswith(".xyz")
                 or item.endswith(".stress")
+                or item.endswith(".inp")
                 or item == cp2k_output_name
                 or item == "output"
                 or item.startswith("cp2k.")
+                or item in ("chunks_manifest.json", "chunk_status.json", "skipped_frames.txt")
             )
             if item not in files_to_keep and item not in extra_keep and not is_cp2k_data:
                 try:
                     os.remove(full_path)
                 except Exception as exc:
                     print(f"    Warning: Unable to remove {item}: {exc}")
+
+
+def _collect_conversion_targets(
+    wdir: Path,
+    manifest: dict[str, Any] | None,
+) -> list[tuple[str, Path, dict[int, dict[str, Any]] | None]]:
+    """Build ordered list of (display_rel, dir_path, chunk_frames_by_snap)."""
+    if manifest is None:
+        run_dirs = sorted(
+            [d for d in os.listdir(wdir) if (wdir / d).is_dir() and d.startswith("run_")],
+            key=natural_sort_key,
+        )
+        all_dirs = ["."] + run_dirs
+        return [
+            (rel, wdir if rel == "." else (wdir / rel), None)
+            for rel in all_dirs
+        ]
+
+    targets: list[tuple[str, Path, dict[int, dict[str, Any]] | None]] = []
+    for ch in manifest.get("chunks", []):
+        rel_chunk = str(ch.get("rel_dir", "."))
+        c_dir = wdir if rel_chunk == "." else (wdir / rel_chunk)
+        if not c_dir.is_dir():
+            continue
+        frames_by_snap = {
+            int(f["local_snap"]): f
+            for f in ch.get("frames", [])
+            if "local_snap" in f
+        }
+        targets.append((rel_chunk, c_dir, frames_by_snap))
+        sub_runs = sorted(
+            [d for d in os.listdir(c_dir) if (c_dir / d).is_dir() and d.startswith("run_")],
+            key=natural_sort_key,
+        )
+        for r_name in sub_runs:
+            r_rel = r_name if rel_chunk == "." else f"{rel_chunk}/{r_name}"
+            targets.append((r_rel, c_dir / r_name, frames_by_snap))
+    return targets
 
 
 def process_cp2k_directories(
@@ -133,8 +281,9 @@ def process_cp2k_directories(
     converter: Callable[[Path, str], Path] | None = None,
     outlier_filter_cfg: dict[str, Any] | None = None,
     fallback_e0s: Any = None,
+    allow_partial_chunks: bool = False,
 ) -> Path:
-    """Convert root and run_* CP2K subdirectories in natural order and merge into final_output_name."""
+    """Convert root/chunk_* and run_* CP2K subdirectories in order, attach metadata, and merge."""
     wdir = Path(work_dir)
     keep_set = set(files_to_keep)
     extra_keep = {
@@ -146,6 +295,10 @@ def process_cp2k_directories(
     if inp_file:
         extra_keep.add(inp_file)
 
+    manifest = load_chunks_manifest(wdir)
+    if manifest is not None:
+        validate_chunks_completeness(wdir, allow_partial_chunks=allow_partial_chunks)
+
     if converter is None:
         from leyla.blocks.cp2k_to_ase.conversion import convert_cp2k_dir
 
@@ -154,24 +307,20 @@ def process_cp2k_directories(
 
         converter = _default_converter
 
-    run_dirs = sorted(
-        [d for d in os.listdir(wdir) if (wdir / d).is_dir() and d.startswith("run_")],
-        key=natural_sort_key,
-    )
-    all_dirs = ["."] + run_dirs
-    print(f"Detected directories in the correct order: {all_dirs}")
+    targets = _collect_conversion_targets(wdir, manifest)
+    print(f"Detected directories in the correct order: {[t[0] for t in targets]}")
     print("---------------------------------------------------")
 
     valid_converted_count = 0
 
-    for rel_dir in all_dirs:
-        dpath = wdir if rel_dir == "." else (wdir / rel_dir)
+    for rel_dir, dpath, frames_by_snap in targets:
         print(f">>> Processing directory: {rel_dir}")
 
         has_all_outputs, _ = check_cp2k_outputs(dpath, inp_file=inp_file)
-        if not has_all_outputs:
+        ener_steps = count_ener_steps(dpath, inp_file=inp_file)
+        if not has_all_outputs or ener_steps == 0:
             print(
-                f"    [WARNING] Simulation incomplete or missing output files "
+                f"    [WARNING] Simulation incomplete, empty (steps={ener_steps}), or missing output files "
                 f"(energy, positions, or forces) in '{rel_dir}'. Directory skipped."
             )
             continue
@@ -189,6 +338,13 @@ def process_cp2k_directories(
         if extxyz_path.exists():
             print("    Updating keys to REF_forces and REF_energy...")
             rename_extxyz_properties(extxyz_path)
+            if frames_by_snap:
+                first_snap = extract_first_snapshot(dpath, inp_file=inp_file)
+                attached = attach_frame_metadata_to_extxyz(extxyz_path, first_snap, frames_by_snap)
+                print(
+                    f"    Reattached orig_frame_index/uncertainty metadata "
+                    f"(first_snapshot={first_snap}, frames={attached})."
+                )
             valid_converted_count += 1
         else:
             print(f"    Warning: {extxyz_path} not found in {rel_dir}")
@@ -203,7 +359,7 @@ def process_cp2k_directories(
             "Unable to generate output file for Active Learning."
         )
 
-    print(f"Total directories successfully converted: {valid_converted_count}/{len(all_dirs)}")
+    print(f"Total directories successfully converted: {valid_converted_count}/{len(targets)}")
 
     final_output_path = wdir / final_output_name
     print(f"Merging all_data.extxyz files into {final_output_name}...")
@@ -211,8 +367,7 @@ def process_cp2k_directories(
         os.remove(final_output_path)
 
     with open(final_output_path, "wb") as outfile:
-        for rel_dir in all_dirs:
-            dpath = wdir if rel_dir == "." else (wdir / rel_dir)
+        for _, dpath, _ in targets:
             extxyz_path = dpath / "all_data.extxyz"
             if extxyz_path.exists():
                 with open(extxyz_path, "rb") as infile:
@@ -222,8 +377,7 @@ def process_cp2k_directories(
 
     print("---------------------------------------------------")
     print("Deleting remaining 'CP' directories...")
-    for rel_dir in all_dirs:
-        dpath = wdir if rel_dir == "." else (wdir / rel_dir)
+    for rel_dir, dpath, _ in targets:
         cp_path = dpath / "CP"
         if cp_path.exists() and cp_path.is_dir():
             try:
@@ -277,6 +431,7 @@ def main(argv: list[str] | None = None) -> None:
         config_filename=os.path.basename(args.config),
         outlier_filter_cfg=blk_cfg.get("outlier_filter"),
         fallback_e0s=fallback_e0s,
+        allow_partial_chunks=bool(blk_cfg.get("allow_partial_chunks", False)),
     )
 
 
