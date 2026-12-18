@@ -693,3 +693,32 @@ def format_status_report(report: dict[str, Any]) -> str:
     lines.append(f"Frame Funnel: {report['frame_funnel']['text']}")
     lines.append("==========================================================================================")
     return "\n".join(lines)
+
+
+def record_clean_event(
+    root_dir: str | Path,
+    *,
+    profile: str,
+    codes: Sequence[str],
+    files_deleted: int,
+    bytes_freed: int,
+) -> bool:
+    """Append a clean_history audit entry into existing leyla_state.json (no-op if absent)."""
+    state = load_state(root_dir)
+    if state is None:
+        return False
+
+    now = utc_now_iso()
+    state["updated_at"] = now
+    clean_history = state.setdefault("clean_history", [])
+    clean_history.append(
+        {
+            "timestamp": now,
+            "profile": str(profile),
+            "codes": [str(c) for c in codes],
+            "files_deleted": int(files_deleted),
+            "bytes_freed": int(bytes_freed),
+        }
+    )
+    save_state_atomic(root_dir, state)
+    return True

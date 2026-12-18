@@ -10,6 +10,7 @@ import time
 
 from leyla import __version__
 from leyla.core.checker import format_check_report, run_preflight_checks
+from leyla.core.cleaner import execute_clean_plan, format_clean_report
 from leyla.core.config import ConfigError, load_config
 from leyla.core.monitor import collect_monitor_snapshot, format_monitor_report
 from leyla.core.orchestrator import PipelineOrchestrator
@@ -180,6 +181,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="Consolidate on-disk artifacts/metrics atomically into leyla_state.json",
     )
     status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+
+    clean_parser = subparsers.add_parser(
+        "clean",
+        help="Safely clean regenerable heavy $SCRATCH intermediates (dry-run by default)",
+    )
+    clean_parser.add_argument(
+        "--config",
+        type=str,
+        default="leyla_config.yaml",
+        help="Path to YAML configuration file",
+    )
+    clean_parser.add_argument(
+        "--root",
+        type=str,
+        default=".",
+        help="Working root directory containing step folders (default: current directory)",
+    )
+    clean_parser.add_argument(
+        "--profile",
+        choices=("safe", "deep"),
+        default="safe",
+        help="Cleanup profile preset (default: safe)",
+    )
+    clean_parser.add_argument(
+        "--include",
+        nargs="+",
+        default=[],
+        help="Promote specific group code(s) to DELETE",
+    )
+    clean_parser.add_argument(
+        "--exclude",
+        nargs="+",
+        default=[],
+        help="Force specific group code(s) to KEEP (overrides --profile/--include)",
+    )
+    clean_parser.add_argument(
+        "--ignore-gates",
+        action="store_true",
+        help="Allow deleting gated groups even if downstream validation artifacts are absent",
+    )
+    clean_mode = clean_parser.add_mutually_exclusive_group()
+    clean_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview deletions without removing anything (default behavior)",
+    )
+    clean_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute deletions (without --apply, runs strictly as read-only dry-run)",
+    )
+    clean_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output",
@@ -367,6 +424,40 @@ def handle_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_clean(args: argparse.Namespace) -> int:
+    root_dir = Path(args.root).resolve()
+    src_dir = Path(__file__).resolve().parents[1]
+    config_path = find_file(args.config, root_dir, src_dir)
+
+    if not config_path.exists():
+        log(f"Configuration file '{config_path}' not found!", "ERROR")
+        return 1
+
+    try:
+        cfg = load_config(config_path)
+        report = execute_clean_plan(
+            cfg=cfg,
+            root_dir=root_dir,
+            profile=args.profile,
+            include=list(args.include or []),
+            exclude=list(args.exclude or []),
+            ignore_gates=bool(args.ignore_gates),
+            apply=bool(args.apply),
+        )
+    except ValueError as exc:
+        log(str(exc), "ERROR")
+        return 2
+    except (ConfigError, FileNotFoundError) as exc:
+        log(str(exc), "ERROR")
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_clean_report(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -387,6 +478,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_monitor(args)
     if args.command == "status":
         return handle_status(args)
+    if args.command == "clean":
+        return handle_clean(args)
 
     parser.print_help()
     return 0
