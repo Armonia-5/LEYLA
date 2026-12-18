@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from leyla.core.utils import log, write_text_lf
+from leyla.core.utils import log, to_posix_path, write_text_lf
 
 # Complete periodic table symbol -> atomic number mapping (Z=1..118)
 _ELEMENTS_ORDERED = [
@@ -428,15 +428,63 @@ def _write_plots(
         plt.close(fig_f)
 
 
+def _resolve_reference_dataset_path(
+    raw_ref: Any,
+    fallback_ref: str | Path | None,
+    *,
+    root_dir: Path | None,
+    work_dir: Path,
+) -> Path:
+    """Resolve `reference_dataset_file` (or fallback) against `root_dir` / `work_dir`."""
+    chosen = raw_ref if (raw_ref is not None and str(raw_ref).strip()) else fallback_ref
+    if chosen is None or not str(chosen).strip():
+        raise FileNotFoundError(
+            "outlier_filter.mad_reference_mode='reference_pool' requires an existing "
+            "reference_dataset_file (or fallback train_file/training_data_file), "
+            "but none was configured."
+        )
+    cand = Path(str(chosen).strip())
+    if cand.is_absolute():
+        if cand.is_file():
+            return cand
+        raise FileNotFoundError(
+            f"outlier_filter.mad_reference_mode='reference_pool' reference_dataset_file "
+            f"not found: {cand}"
+        )
+
+    search_roots: list[Path] = []
+    if root_dir is not None:
+        search_roots.append(root_dir)
+    if work_dir not in search_roots:
+        search_roots.append(work_dir)
+    if work_dir.parent not in search_roots:
+        search_roots.append(work_dir.parent)
+
+    for base in search_roots:
+        p = base / cand
+        if p.is_file():
+            return p.resolve()
+
+    searched = ", ".join(to_posix_path(b / cand) for b in search_roots)
+    raise FileNotFoundError(
+        f"outlier_filter.mad_reference_mode='reference_pool' reference_dataset_file "
+        f"'{cand}' was not found. Searched: {searched}"
+    )
+
+
 def run_outlier_filter(
     extxyz_path: str | Path,
     work_dir: str | Path,
     filter_cfg: dict[str, Any],
     fallback_e0s: Any = None,
+    *,
+    root_dir: str | Path | None = None,
+    fallback_reference_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """Filter energetic and force outliers from merged extxyz and write reports/.dat/.png."""
     ex_path = Path(extxyz_path)
     wdir = Path(work_dir)
+    rdir = Path(root_dir) if root_dir is not None else None
     frames = read_extxyz_frames(ex_path)
     if not frames:
         raise RuntimeError(f"Outlier filter received empty dataset: {ex_path}")
@@ -449,13 +497,41 @@ def run_outlier_filter(
     if max_force_threshold is not None:
         max_force_threshold = float(max_force_threshold)
 
+    mad_ref_mode = str(filter_cfg.get("mad_reference_mode", "batch_only")).strip().lower()
+    if mad_ref_mode not in ("batch_only", "reference_pool"):
+        raise ValueError(
+            f"Unsupported outlier_filter.mad_reference_mode={mad_ref_mode!r}. "
+            "Must be 'batch_only' or 'reference_pool'."
+        )
+
     e0s: dict[int, float] | None = None
     if energy_mode == "formation_energy_per_atom":
         raw_e0s = fallback_e0s if str(e0s_source).strip().lower() == "auto" else e0s_source
         e0s = parse_e0s(raw_e0s)
 
     energy_values = compute_energy_metrics(frames, energy_mode=energy_mode, e0s=e0s)
-    bounds = compute_energy_bounds(energy_values, method=method, k=k)
+    ref_path: Path | None = None
+    n_reference_frames = 0
+
+    if mad_ref_mode == "reference_pool":
+        ref_path = _resolve_reference_dataset_path(
+            filter_cfg.get("reference_dataset_file"),
+            fallback_reference_file,
+            root_dir=rdir,
+            work_dir=wdir,
+        )
+        # Read-only: never modify or discard frames from reference_dataset_file
+        ref_frames = read_extxyz_frames(ref_path)
+        if not ref_frames:
+            raise ValueError(
+                f"Reference pool dataset '{ref_path}' for mad_reference_mode='reference_pool' is empty."
+            )
+        n_reference_frames = len(ref_frames)
+        ref_energy_values = compute_energy_metrics(ref_frames, energy_mode=energy_mode, e0s=e0s)
+        combined_energy = np.concatenate([ref_energy_values, energy_values])
+        bounds = compute_energy_bounds(combined_energy, method=method, k=k)
+    else:
+        bounds = compute_energy_bounds(energy_values, method=method, k=k)
 
     if bounds["lower"] is not None and bounds["upper"] is not None:
         energy_outliers = (energy_values < bounds["lower"]) | (energy_values > bounds["upper"])
@@ -531,6 +607,7 @@ def run_outlier_filter(
     f_thresh_str = (
         f"{max_force_threshold:.4f} eV/A" if max_force_threshold is not None else "disabled"
     )
+    ref_file_str = to_posix_path(ref_path) if ref_path is not None else "none"
 
     summary_lines = [
         "=============================================================",
@@ -539,6 +616,9 @@ def run_outlier_filter(
         f"Requested method       : {bounds['requested_method']}",
         f"Effective method       : {bounds['effective_method']}",
         f"Fallback triggered     : {bounds['fallback_used']}",
+        f"MAD reference mode     : {mad_ref_mode}",
+        f"Reference dataset file : {ref_file_str}",
+        f"Reference pool size    : {n_reference_frames}",
         f"Energy mode            : {energy_mode}",
         f"Multiplier (k)         : {k}",
         f"Center (median/mean)   : {bounds['center']:.8f} eV/atom",
@@ -580,14 +660,18 @@ def run_outlier_filter(
     )
 
     log(
-        f"Outlier filter completed ({bounds['effective_method']}): "
-        f"kept {len(kept_frames)}/{len(frames)}, rejected {len(rejected_frames)}."
+        f"Outlier filter completed ({bounds['effective_method']}, mode={mad_ref_mode}): "
+        f"kept {len(kept_frames)}/{len(frames)}, rejected {len(rejected_frames)}"
+        + (f" (reference_pool={n_reference_frames})." if n_reference_frames else ".")
     )
 
     return {
         "total": len(frames),
         "kept": len(kept_frames),
         "rejected": len(rejected_frames),
+        "mad_reference_mode": mad_ref_mode,
+        "reference_dataset_file": ref_path,
+        "n_reference_frames": n_reference_frames,
         "bounds": bounds,
         "summary_path": summary_path,
         "rejected_path": rejected_path if rejected_frames else None,

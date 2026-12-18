@@ -100,7 +100,12 @@ _HARD_PROTECTED_EXACT_NAMES = frozenset(
         "colvar_fill_summary.txt",
         "new_frames_soap.extxyz",
         "new_frames_colvar.extxyz",
+        "new_frames_refine.extxyz",
         "cp2k_to_ase_source_summary.txt",
+        "candidates_for_cp2k.xyz",
+        "colvar_refine.mapping.txt",
+        "colvar_refine_summary.txt",
+        "colvar_refine_results.json",
     }
 )
 _HARD_PROTECTED_SUFFIXES: tuple[str, ...] = (
@@ -221,6 +226,35 @@ def is_hard_protected(
         )
         st_stem = Path(st_name).stem
         if name in (st_name, f"{st_stem}.mapping.txt", f"{st_stem}.pdb"):
+            return True
+
+    # Protect REFINEMENTS/ round configs, candidates, reports, datasets, MODEL/, and 08_MODEL_EXPORT/
+    ref_dir = block_dirs.get("colvar_refine")
+    if ref_dir is not None and _is_within_dir(path, ref_dir):
+        if ".tmp." in name:
+            return False
+        if name in (
+            "leyla_config.yaml",
+            "candidates_for_cp2k.xyz",
+            "candidates_for_cp2k.pdb",
+            "colvar_refine.mapping.txt",
+            "colvar_refine_summary.txt",
+            "colvar_refine_results.json",
+        ):
+            return True
+        ms_dirname = str(cfg.get("blocks", {}).get("model_selection", {}).get("dirname") or "MODEL")
+        me_dirname = str(cfg.get("blocks", {}).get("model_export", {}).get("dirname") or "08_MODEL_EXPORT")
+        ase_dirname = str(cfg.get("blocks", {}).get("cp2k_to_ase", {}).get("dirname") or "05_XYZ_TO_ASE")
+        final_name = str(
+            cfg.get("blocks", {})
+            .get("cp2k_to_ase", {})
+            .get("final_output_name", "all_data_active_learning.extxyz")
+        )
+        rel_str = os.path.relpath(os.path.abspath(str(path)), os.path.abspath(str(ref_dir)))
+        rel_parts = () if rel_str == "." else Path(rel_str).parts
+        if len(rel_parts) >= 2 and rel_parts[1] in (ms_dirname, me_dirname):
+            return True
+        if len(rel_parts) == 3 and rel_parts[1] == ase_dirname and rel_parts[2] in (final_name, "all_data.extxyz"):
             return True
 
     return False

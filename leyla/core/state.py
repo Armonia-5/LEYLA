@@ -354,7 +354,134 @@ def inspect_block_on_disk(
             },
         }
 
+    if block_name == "colvar_refine":
+        rounds, _ = inspect_refinement_rounds(cfg, r_dir)
+        if not rounds:
+            return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        total_cand = sum(int(r.get("n_candidates", 0)) for r in rounds)
+        done_rounds = sum(1 for r in rounds if r.get("status") == "DONE")
+        return {
+            "status": "DONE" if done_rounds == len(rounds) else "PARTIAL",
+            "work_dir": rel_work_dir,
+            "metrics": {
+                "n_rounds": len(rounds),
+                "done_rounds": done_rounds,
+                "total_candidates": total_cand,
+            },
+        }
+
     return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+
+
+def inspect_refinement_rounds(
+    cfg: dict[str, Any],
+    root_dir: str | Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Scan `REFINEMENTS/round_XX/` workspaces and determine the latest exported model."""
+    import re
+
+    r_dir = Path(root_dir).resolve()
+    blocks = cfg.get("blocks", {})
+    ref_dirname = str(blocks.get("colvar_refine", {}).get("dirname") or "REFINEMENTS")
+    ref_root = r_dir / ref_dirname
+    ase_dirname = str(blocks.get("cp2k_to_ase", {}).get("dirname") or "05_XYZ_TO_ASE")
+    final_name = str(blocks.get("cp2k_to_ase", {}).get("final_output_name") or "all_data_active_learning.extxyz")
+    ms_dirname = str(blocks.get("model_selection", {}).get("dirname") or "MODEL")
+    me_dirname = str(blocks.get("model_export", {}).get("dirname") or "08_MODEL_EXPORT")
+    reftraj_dirname = str(blocks.get("cp2k_reftraj", {}).get("dirname") or "04_REFTRAJ")
+    train_dirname = str(blocks.get("mace_training", {}).get("dirname") or "06_MACE_TRAINING")
+
+    round_re = re.compile(r"^round_(\d+)$")
+    round_dirs: list[tuple[int, Path]] = []
+    if ref_root.is_dir():
+        for entry in ref_root.iterdir():
+            if entry.is_dir():
+                m = round_re.match(entry.name)
+                if m:
+                    round_dirs.append((int(m.group(1)), entry))
+    round_dirs.sort(key=lambda pair: pair[0])
+
+    rounds: list[dict[str, Any]] = []
+    latest_export: dict[str, Any] | None = None
+
+    for _, rd in round_dirs:
+        n_cand = 0
+        res_json = rd / "colvar_refine_results.json"
+        if res_json.is_file():
+            try:
+                payload = json.loads(res_json.read_text(encoding="utf-8"))
+                n_cand = int(payload.get("n_selected", 0))
+            except (OSError, json.JSONDecodeError, ValueError):
+                n_cand = 0
+        if n_cand == 0:
+            cand_xyz = rd / "candidates_for_cp2k.xyz"
+            if cand_xyz.is_file():
+                n_cand = count_xyz_frames_streaming(cand_xyz)
+
+        ds_path = rd / ase_dirname / final_name
+        ds_frames = count_xyz_frames_streaming(ds_path) if ds_path.is_file() else 0
+
+        ms_dir = rd / ms_dirname
+        winner_model: str | None = None
+        if ms_dir.is_dir():
+            ms_summary = _parse_model_selection_summary(ms_dir / "model_selection_summary.txt")
+            if ms_summary.get("winner_model"):
+                winner_model = str(ms_summary["winner_model"])
+            else:
+                models = sorted(p.name for p in ms_dir.glob("*.model"))
+                if models:
+                    winner_model = models[0]
+
+        exp_dir = rd / me_dirname
+        exp_files: list[str] = []
+        if exp_dir.is_dir():
+            exp_files = sorted(
+                p.name
+                for p in exp_dir.iterdir()
+                if p.is_file() and (p.suffix in (".pt", ".json") and p.name != "export_manifest.json")
+            )
+
+        if exp_files or winner_model:
+            r_status = "DONE"
+        elif any((rd / d).is_dir() for d in (reftraj_dirname, ase_dirname, train_dirname)):
+            r_status = "PARTIAL"
+        else:
+            r_status = "PREPARED"
+
+        rounds.append(
+            {
+                "round_name": rd.name,
+                "round_dir": to_posix_path(rd),
+                "status": r_status,
+                "n_candidates": n_cand,
+                "dataset_frames": ds_frames,
+                "winner_model": winner_model,
+                "exported_files": exp_files,
+            }
+        )
+        if exp_files:
+            latest_export = {
+                "source": rd.name,
+                "dir": to_posix_path(exp_dir),
+                "files": exp_files,
+            }
+
+    if latest_export is None:
+        root_exp_dir = r_dir / me_dirname
+        if root_exp_dir.is_dir():
+            root_exp_files = sorted(
+                p.name
+                for p in root_exp_dir.iterdir()
+                if p.is_file() and (p.suffix in (".pt", ".json") and p.name != "export_manifest.json")
+            )
+            if root_exp_files:
+                latest_export = {
+                    "source": "root",
+                    "dir": to_posix_path(root_exp_dir),
+                    "files": root_exp_files,
+                }
+
+    return rounds, latest_export
 
 
 def record_block_execution(
@@ -447,7 +574,7 @@ def record_block_execution(
 def _tracked_block_order(cfg: dict[str, Any]) -> list[str]:
     registry = get_default_registry()
     order = list(MAIN_PIPELINE_ORDER)
-    for extra in ("mae_eval", "colvar_viz"):
+    for extra in ("mae_eval", "colvar_viz", "colvar_refine"):
         if registry.has(extra) and extra not in order:
             order.append(extra)
     return order
@@ -591,6 +718,7 @@ def collect_status_report(
         }
 
     funnel = build_frame_funnel(blocks_report)
+    refinements, latest_exported_model = inspect_refinement_rounds(cfg, r_dir)
     state_path = r_dir / STATE_FILENAME
 
     if sync:
@@ -640,6 +768,8 @@ def collect_status_report(
         },
         "blocks": blocks_report,
         "frame_funnel": funnel,
+        "refinements": refinements,
+        "latest_exported_model": latest_exported_model,
         "history": list((persisted or {}).get("history", [])),
     }
 
@@ -707,6 +837,11 @@ def _format_block_metrics(block_name: str, metrics: dict[str, Any]) -> str:
         if n_st:
             txt += f", test={n_st}"
         return txt
+    if block_name == "colvar_refine":
+        n_r = metrics.get("n_rounds", 0)
+        if not n_r:
+            return "-"
+        return f"rounds={n_r} (done={metrics.get('done_rounds', 0)}), candidates={metrics.get('total_candidates', 0)}"
     return "-"
 
 
@@ -757,6 +892,28 @@ def format_status_report(report: dict[str, Any]) -> str:
 
     lines.append("-" * 90)
     lines.append(f"Frame Funnel: {report['frame_funnel']['text']}")
+
+    refinements = report.get("refinements", [])
+    if refinements:
+        lines.append("-" * 90)
+        lines.append("Refinement Rounds:")
+        for rnd in refinements:
+            exp_s = ", ".join(rnd.get("exported_files", [])) if rnd.get("exported_files") else "-"
+            win_s = rnd.get("winner_model") or "-"
+            ds_s = str(rnd.get("dataset_frames", 0)) if rnd.get("dataset_frames") else "-"
+            lines.append(
+                f"  {rnd['round_name']:<10} [{rnd['status']:<8}] "
+                f"candidates={rnd['n_candidates']:<4} dataset={ds_s:<6} "
+                f"winner={win_s} exported={exp_s}"
+            )
+
+    latest_exp = report.get("latest_exported_model")
+    if latest_exp:
+        lines.append(
+            f"Latest Exported Model: [{latest_exp['source']}] "
+            f"{', '.join(latest_exp['files'])} ({latest_exp['dir']})"
+        )
+
     lines.append("==========================================================================================")
     return "\n".join(lines)
 

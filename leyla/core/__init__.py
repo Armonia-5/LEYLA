@@ -50,6 +50,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "build_nd_grid": ("leyla.core.colvar", "build_nd_grid"),
     "check_header_cv_compatibility": ("leyla.core.colvar", "check_header_cv_compatibility"),
     "compute_cv_space_id": ("leyla.core.colvar", "compute_cv_space_id"),
+    "compute_mae_threshold": ("leyla.core.colvar", "compute_mae_threshold"),
+    "expand_neighbor_cells": ("leyla.core.colvar", "expand_neighbor_cells"),
     "extract_cv_matrix": ("leyla.core.colvar", "extract_cv_matrix"),
     "extract_header_cv_vector": ("leyla.core.colvar", "extract_header_cv_vector"),
     "map_frames_to_colvar": ("leyla.core.colvar", "map_frames_to_colvar"),
@@ -58,6 +60,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_cv_columns": ("leyla.core.colvar", "resolve_cv_columns"),
     "sample_stratified_frames": ("leyla.core.colvar", "sample_stratified_frames"),
     "select_colvar_fill_frames": ("leyla.core.colvar", "select_colvar_fill_frames"),
+    "select_colvar_refine_frames": ("leyla.core.colvar", "select_colvar_refine_frames"),
 }
 
 __all__ = sorted(_EXPORTS)

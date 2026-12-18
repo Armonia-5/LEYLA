@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from pathlib import Path
 import re
@@ -295,7 +296,7 @@ def read_xyz_frame_headers(path: str | Path) -> list[dict[str, Any]]:
             )
 
             uncertainty: float | None = None
-            for ukey in ("uncertainty", "max_std", "std", "mace_std"):
+            for ukey in ("uncertainty", "max_std", "std", "mace_std", "sigma"):
                 uval = kv.get(ukey)
                 if isinstance(uval, (int, float)) and not isinstance(uval, bool):
                     uncertainty = float(uval)
@@ -905,4 +906,460 @@ def select_colvar_fill_frames(
         "truncated_by_cap": truncated_by_cap,
         "fallback_cells_used": fallback_cells_used,
         "skipped_unsafe_cells": skipped_unsafe_cells,
+    }
+
+
+def compute_mae_threshold(
+    values: Sequence[float] | np.ndarray,
+    *,
+    mode: str = "relative_mae",
+    relative_factor: float = 2.0,
+    mad_k: float = 3.0,
+    absolute_min: float | None = None,
+    floor: float | None = 0.0,
+) -> float:
+    """Compute an adaptive MAE hotspot threshold with a protective floor.
+
+    Supported modes:
+    - ``"relative_mae"``: ``max(floor, relative_factor * mean(values))``
+    - ``"mad"``: ``max(floor, median(values) + mad_k * 1.4826 * MAD(values))``
+    - ``"absolute"``: ``max(floor, absolute_min)``
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        raise ValueError("compute_mae_threshold requires at least one finite value.")
+
+    floor_val = 0.0 if floor is None else float(floor)
+    mode_norm = str(mode).strip().lower()
+
+    if mode_norm == "relative_mae":
+        raw = float(relative_factor) * float(np.mean(arr))
+        return max(floor_val, raw)
+
+    if mode_norm == "mad":
+        med = float(np.median(arr))
+        mad = float(np.median(np.abs(arr - med)))
+        raw = med + float(mad_k) * 1.4826 * mad
+        return max(floor_val, raw)
+
+    if mode_norm == "absolute":
+        if absolute_min is None and floor is None:
+            raise ValueError(
+                "mae_threshold_mode='absolute' requires min_mae_f/absolute_min or floor."
+            )
+        raw = float(absolute_min) if absolute_min is not None else floor_val
+        return max(floor_val, raw)
+
+    raise ValueError(
+        f"Unsupported mae_threshold_mode={mode!r}. Expected 'relative_mae', 'mad', or 'absolute'."
+    )
+
+
+def expand_neighbor_cells(
+    hot_cells: Iterable[tuple[int, ...]],
+    neighbor_radius: int,
+    n_bins_per_dim: Sequence[int],
+) -> set[tuple[int, ...]]:
+    """Expand a set of N-D cell coordinates by Chebyshev (L-infinity) radius `neighbor_radius`."""
+    radius = int(neighbor_radius)
+    base = {tuple(int(c) for c in cell) for cell in hot_cells}
+    if radius <= 0 or not base:
+        return base
+
+    expanded: set[tuple[int, ...]] = set()
+    for cell in base:
+        ranges = [
+            range(max(0, c - radius), min(int(n_bins) - 1, c + radius) + 1)
+            for c, n_bins in zip(cell, n_bins_per_dim)
+        ]
+        for nbr in itertools.product(*ranges):
+            expanded.add(nbr)
+    return expanded
+
+
+def select_colvar_refine_frames(
+    colvar_data: dict[str, Any],
+    cv_columns: Sequence[str | int],
+    *,
+    mae_errors: dict[str, Any] | None = None,
+    qbc_uncertainties: dict[int, float] | None = None,
+    excluded_orig_indices: Iterable[int] = (),
+    combine_mode: str = "or",
+    mae_threshold_mode: str = "relative_mae",
+    mae_relative_factor: float = 2.0,
+    mae_mad_k: float = 3.0,
+    min_mae_f: float | None = None,
+    min_mae_e: float | None = None,
+    mae_f_floor: float | None = 0.05,
+    mae_e_floor: float | None = None,
+    qbc_min: float | None = None,
+    qbc_max: float | None = None,
+    neighbor_radius: int = 0,
+    frames_per_hotspot_cell: int = 2,
+    max_added_frames: int | None = None,
+    strategy: str = "highest_safe_uncertainty",
+    fallback_lowest_if_all_above_max: bool = True,
+    seed: int = 42,
+    grid_spacing: Sequence[float] | None = None,
+    n_bins: int = 40,
+    cv_bounds: Sequence[Sequence[float]] | None = None,
+) -> dict[str, Any]:
+    """Identify CV hotspot cells from MAE and/or QBC signals and select unseen refinement frames.
+
+    `mae_errors` (optional) expects a dict with:
+      - ``"orig_indices"``: 1-D int sequence/array of ``orig_frame_index``
+      - ``"force_mae_ev_a"``: 1-D float sequence/array in **eV/A**
+      - ``"energy_err_ev_atom"`` (optional): 1-D float sequence/array in **eV/atom**
+    """
+    comb_norm = str(combine_mode).strip().lower()
+    if comb_norm not in ("or", "and"):
+        raise ValueError(f"combine_mode={combine_mode!r} must be 'or' or 'and'.")
+    strat_norm = str(strategy).strip()
+    if strat_norm not in ("highest_safe_uncertainty", "random"):
+        raise ValueError(
+            f"strategy={strategy!r} must be 'highest_safe_uncertainty' or 'random'."
+        )
+    if isinstance(neighbor_radius, bool) or not isinstance(neighbor_radius, int) or neighbor_radius < 0:
+        raise ValueError(f"neighbor_radius must be an integer >= 0, got {neighbor_radius!r}.")
+    if (
+        isinstance(frames_per_hotspot_cell, bool)
+        or not isinstance(frames_per_hotspot_cell, int)
+        or frames_per_hotspot_cell < 1
+    ):
+        raise ValueError(
+            f"frames_per_hotspot_cell must be an integer >= 1, got {frames_per_hotspot_cell!r}."
+        )
+    if max_added_frames is not None and (
+        isinstance(max_added_frames, bool)
+        or not isinstance(max_added_frames, int)
+        or max_added_frames < 1
+    ):
+        raise ValueError(f"max_added_frames must be null or an integer >= 1, got {max_added_frames!r}.")
+    if qbc_min is not None and qbc_max is not None and float(qbc_min) > float(qbc_max):
+        raise ValueError(f"qbc_min ({qbc_min}) cannot exceed qbc_max ({qbc_max}).")
+
+    has_mae_source = mae_errors is not None and len(mae_errors.get("orig_indices", ())) > 0
+    has_qbc_source = qbc_uncertainties is not None and len(qbc_uncertainties) > 0
+    if not has_mae_source and not has_qbc_source:
+        raise ValueError("select_colvar_refine_frames requires at least one non-empty MAE or QBC source.")
+
+    cv_matrix, col_labels, _ = extract_cv_matrix(colvar_data, cv_columns)
+    orig_row_indices = np.asarray(colvar_data["orig_row_indices"], dtype=np.int64)
+    frame_indices = np.asarray(
+        colvar_data.get("frame_indices", np.arange(len(orig_row_indices), dtype=np.int64)),
+        dtype=np.int64,
+    )
+    row_lookup = build_frame_to_row_lookup(colvar_data)
+
+    global_grid = build_nd_grid(
+        cv_matrix,
+        grid_spacing=grid_spacing,
+        n_bins=n_bins,
+        cv_bounds=cv_bounds,
+    )
+    edges = global_grid["edges"]
+    bounds_used = global_grid["bounds"]
+    in_bounds_mask = global_grid["in_bounds_mask"]
+    n_bins_per_dim = [max(1, len(e) - 1) for e in edges]
+    cell_to_positions: dict[tuple[int, ...], list[int]] = global_grid["cell_to_positions"]
+
+    def _row_pos_to_cell(row_pos: int) -> tuple[int, ...] | None:
+        if not in_bounds_mask[row_pos]:
+            return None
+        pt = cv_matrix[row_pos : row_pos + 1]
+        return _digitize_points(pt, edges)[0]
+
+    # 1. MAE hotspot detection
+    mae_hot_cells: set[tuple[int, ...]] = set()
+    cell_mae_f_score: dict[tuple[int, ...], float] = {}
+    eff_mae_f_thresh: float | None = None
+    eff_mae_e_thresh: float | None = None
+    n_mae_mapped = 0
+    n_mae_unmapped = 0
+
+    if has_mae_source:
+        m_orig = [int(x) for x in mae_errors["orig_indices"]]  # type: ignore[index]
+        m_fmae = np.asarray(mae_errors["force_mae_ev_a"], dtype=np.float64)  # type: ignore[index]
+        m_eerr_raw = mae_errors.get("energy_err_ev_atom")  # type: ignore[union-attr]
+        m_eerr = (
+            np.asarray(m_eerr_raw, dtype=np.float64)
+            if m_eerr_raw is not None
+            else np.full(len(m_orig), np.nan, dtype=np.float64)
+        )
+
+        eff_mae_f_thresh = compute_mae_threshold(
+            m_fmae,
+            mode=mae_threshold_mode,
+            relative_factor=mae_relative_factor,
+            mad_k=mae_mad_k,
+            absolute_min=min_mae_f,
+            floor=mae_f_floor,
+        )
+        energy_active = (min_mae_e is not None) or (mae_e_floor is not None)
+        if energy_active:
+            finite_e = m_eerr[np.isfinite(m_eerr)]
+            if finite_e.size > 0:
+                eff_mae_e_thresh = compute_mae_threshold(
+                    finite_e,
+                    mode=mae_threshold_mode,
+                    relative_factor=mae_relative_factor,
+                    mad_k=mae_mad_k,
+                    absolute_min=min_mae_e,
+                    floor=mae_e_floor,
+                )
+
+        cell_f_vals: dict[tuple[int, ...], list[float]] = {}
+        cell_e_vals: dict[tuple[int, ...], list[float]] = {}
+        for idx_i, fidx in enumerate(m_orig):
+            row_pos = row_lookup.get(fidx)
+            if row_pos is None:
+                n_mae_unmapped += 1
+                continue
+            ck = _row_pos_to_cell(row_pos)
+            if ck is None:
+                n_mae_unmapped += 1
+                continue
+            fv = float(m_fmae[idx_i])
+            if math.isfinite(fv):
+                cell_f_vals.setdefault(ck, []).append(fv)
+            ev = float(m_eerr[idx_i])
+            if math.isfinite(ev):
+                cell_e_vals.setdefault(ck, []).append(ev)
+            n_mae_mapped += 1
+
+        for ck, fvals in cell_f_vals.items():
+            mean_f = float(np.mean(fvals))
+            cell_mae_f_score[ck] = mean_f
+            is_hot = mean_f > eff_mae_f_thresh
+            if not is_hot and eff_mae_e_thresh is not None and ck in cell_e_vals:
+                if float(np.mean(cell_e_vals[ck])) > eff_mae_e_thresh:
+                    is_hot = True
+            if is_hot:
+                mae_hot_cells.add(ck)
+
+    # 2. QBC hotspot detection
+    qbc_hot_cells: set[tuple[int, ...]] = set()
+    cell_qbc_score: dict[tuple[int, ...], float] = {}
+    qbc_map: dict[int, float] = {int(k): float(v) for k, v in (qbc_uncertainties or {}).items()}
+    n_qbc_mapped = 0
+    n_qbc_unmapped = 0
+
+    if has_qbc_source:
+        qmin_val = float(qbc_min) if qbc_min is not None else None
+        qmax_val = float(qbc_max) if qbc_max is not None else None
+        cell_q_vals: dict[tuple[int, ...], list[float]] = {}
+        for fidx, sigma in qbc_map.items():
+            if not math.isfinite(sigma):
+                continue
+            row_pos = row_lookup.get(fidx)
+            if row_pos is None:
+                n_qbc_unmapped += 1
+                continue
+            ck = _row_pos_to_cell(row_pos)
+            if ck is None:
+                n_qbc_unmapped += 1
+                continue
+            n_qbc_mapped += 1
+            in_band = (qmin_val is None or sigma >= qmin_val) and (
+                qmax_val is None or sigma <= qmax_val
+            )
+            if in_band:
+                qbc_hot_cells.add(ck)
+                cell_q_vals.setdefault(ck, []).append(sigma)
+        for ck, svals in cell_q_vals.items():
+            cell_qbc_score[ck] = float(np.max(svals))
+
+    # 3. Combine hotspot seed cells
+    if has_mae_source and has_qbc_source:
+        if comb_norm == "or":
+            seed_hot_cells = mae_hot_cells | qbc_hot_cells
+        else:
+            seed_hot_cells = mae_hot_cells & qbc_hot_cells
+    elif has_mae_source:
+        seed_hot_cells = set(mae_hot_cells)
+    else:
+        seed_hot_cells = set(qbc_hot_cells)
+
+    # 4. Expand neighbors and intersect with occupied MD cells
+    expanded_cells = expand_neighbor_cells(seed_hot_cells, neighbor_radius, n_bins_per_dim)
+    target_cells = sorted(expanded_cells & set(cell_to_positions.keys()))
+
+    # 5. Pick unseen candidate frames from each target cell
+    excluded_set = {int(idx) for idx in excluded_orig_indices}
+    rng = np.random.default_rng(int(seed))
+    cell_perm = rng.permutation(len(target_cells)) if target_cells else np.array([], dtype=np.int64)
+    cell_rank_by_key = {target_cells[int(idx)]: rank for rank, idx in enumerate(cell_perm)}
+
+    def _cell_reason(ck: tuple[int, ...]) -> str:
+        in_m = ck in mae_hot_cells
+        in_q = ck in qbc_hot_cells
+        if in_m and in_q:
+            return "mae+qbc"
+        if in_m:
+            return "mae"
+        if in_q:
+            return "qbc"
+        return "neighbor"
+
+    def _cell_severity(ck: tuple[int, ...]) -> tuple[int, float]:
+        # Seed cells rank ahead of pure neighbor cells; higher MAE or QBC ranks first
+        is_seed = 0 if ck in seed_hot_cells else 1
+        norm_mae = (
+            cell_mae_f_score[ck] / max(eff_mae_f_thresh, 1e-12)
+            if (ck in cell_mae_f_score and eff_mae_f_thresh is not None)
+            else 0.0
+        )
+        norm_qbc = (
+            cell_qbc_score[ck] / max(float(qbc_max), 1e-12)
+            if (ck in cell_qbc_score and qbc_max is not None and float(qbc_max) > 0)
+            else cell_qbc_score.get(ck, 0.0)
+        )
+        return is_seed, max(norm_mae, norm_qbc)
+
+    candidates_selected: list[dict[str, Any]] = []
+    fallback_cells_used = 0
+    skipped_unsafe_cells = 0
+    excluded_overlap = 0
+
+    for ck in target_cells:
+        cands: list[tuple[int, int, float | None]] = []
+        for pos in cell_to_positions[ck]:
+            fidx = int(frame_indices[pos])
+            if fidx in excluded_set:
+                excluded_overlap += 1
+                continue
+            sig = qbc_map.get(fidx)
+            cands.append((pos, fidx, sig))
+        if not cands:
+            continue
+
+        reason = _cell_reason(ck)
+        is_seed_tier, sev_score = _cell_severity(ck)
+        cell_rank = cell_rank_by_key[ck]
+        has_cell_unc = any(sig is not None and math.isfinite(float(sig)) for _, _, sig in cands)
+
+        if strat_norm == "random" or not has_cell_unc:
+            perm = rng.permutation(len(cands))
+            pick_n = min(frames_per_hotspot_cell, len(cands))
+            for r_idx in range(pick_n):
+                pos, fidx, sig = cands[int(perm[r_idx])]
+                candidates_selected.append(
+                    {
+                        "pos": pos,
+                        "frame_idx": fidx,
+                        "raw_row": int(orig_row_indices[pos]),
+                        "sigma": float(sig) if (sig is not None and math.isfinite(float(sig))) else None,
+                        "cell": ck,
+                        "reason": reason,
+                        "seed_tier": is_seed_tier,
+                        "round_idx": r_idx,
+                        "severity": sev_score,
+                        "cell_rank": cell_rank,
+                    }
+                )
+            continue
+
+        with_unc = [(p, f, float(s)) for p, f, s in cands if s is not None and math.isfinite(float(s))]
+        without_unc = [(p, f, None) for p, f, s in cands if s is None or not math.isfinite(float(s))]
+
+        if qbc_max is not None:
+            qmax_val = float(qbc_max)
+            safe = sorted([c for c in with_unc if c[2] <= qmax_val], key=lambda x: (-x[2], x[1]))
+            unsafe = sorted([c for c in with_unc if c[2] > qmax_val], key=lambda x: (x[2], x[1]))
+        else:
+            safe = sorted(with_unc, key=lambda x: (-x[2], x[1]))
+            unsafe = []
+
+        if safe:
+            ordered = safe + (without_unc if len(safe) < frames_per_hotspot_cell else [])
+        elif unsafe:
+            if fallback_lowest_if_all_above_max:
+                ordered = unsafe
+                fallback_cells_used += 1
+            else:
+                skipped_unsafe_cells += 1
+                continue
+        else:
+            ordered = without_unc
+
+        pick_n = min(frames_per_hotspot_cell, len(ordered))
+        for r_idx in range(pick_n):
+            pos, fidx, sig = ordered[r_idx]
+            candidates_selected.append(
+                {
+                    "pos": pos,
+                    "frame_idx": fidx,
+                    "raw_row": int(orig_row_indices[pos]),
+                    "sigma": float(sig) if sig is not None else None,
+                    "cell": ck,
+                    "reason": reason,
+                    "seed_tier": is_seed_tier,
+                    "round_idx": r_idx,
+                    "severity": sev_score,
+                    "cell_rank": cell_rank,
+                }
+            )
+
+    n_before_cap = len(candidates_selected)
+    truncated_by_cap = False
+    if max_added_frames is not None and n_before_cap > int(max_added_frames):
+        truncated_by_cap = True
+        candidates_selected.sort(
+            key=lambda c: (c["seed_tier"], c["round_idx"], -c["severity"], c["cell_rank"], c["frame_idx"])
+        )
+        candidates_selected = candidates_selected[: int(max_added_frames)]
+
+    candidates_selected.sort(key=lambda c: c["frame_idx"])
+    picked_positions = [c["pos"] for c in candidates_selected]
+    selected_orig = [c["frame_idx"] for c in candidates_selected]
+    selected_raw = [c["raw_row"] for c in candidates_selected]
+    selected_unc = [c["sigma"] for c in candidates_selected]
+    selected_cv = (
+        cv_matrix[picked_positions]
+        if picked_positions
+        else np.empty((0, len(col_labels)), dtype=np.float64)
+    )
+
+    return {
+        "selected_orig_indices": selected_orig,
+        "selected_raw_colvar_rows": selected_raw,
+        "selected_positions": picked_positions,
+        "selected_cv_values": selected_cv,
+        "selected_uncertainties": selected_unc,
+        "selected_records": [
+            {
+                "orig_frame_index": c["frame_idx"],
+                "raw_colvar_row": c["raw_row"],
+                "cell": list(c["cell"]),
+                "reason": c["reason"],
+                "uncertainty": c["sigma"],
+            }
+            for c in candidates_selected
+        ],
+        "cv_labels": col_labels,
+        "bounds_used": [list(b) for b in bounds_used],
+        "n_bins_per_dim": n_bins_per_dim,
+        "n_total_occupied_cells": int(global_grid["n_cells_occupied"]),
+        "n_mae_mapped": n_mae_mapped,
+        "n_mae_unmapped": n_mae_unmapped,
+        "n_qbc_mapped": n_qbc_mapped,
+        "n_qbc_unmapped": n_qbc_unmapped,
+        "n_mae_hot_cells": len(mae_hot_cells),
+        "n_qbc_hot_cells": len(qbc_hot_cells),
+        "n_seed_hot_cells": len(seed_hot_cells),
+        "n_target_cells": len(target_cells),
+        "n_cells_selected": len({c["cell"] for c in candidates_selected}),
+        "eff_mae_f_threshold": eff_mae_f_thresh,
+        "eff_mae_e_threshold": eff_mae_e_thresh,
+        "qbc_min": float(qbc_min) if qbc_min is not None else None,
+        "qbc_max": float(qbc_max) if qbc_max is not None else None,
+        "n_excluded_overlap": excluded_overlap,
+        "n_candidates_before_cap": n_before_cap,
+        "n_selected": len(candidates_selected),
+        "truncated_by_cap": truncated_by_cap,
+        "fallback_cells_used": fallback_cells_used,
+        "skipped_unsafe_cells": skipped_unsafe_cells,
+        "combine_mode": comb_norm,
+        "neighbor_radius": neighbor_radius,
     }

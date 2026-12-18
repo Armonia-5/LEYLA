@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterable
 
 from leyla.blocks.cp2k_reftraj.chunking import load_chunks_manifest
 from leyla.blocks.cp2k_to_ase.block import validate_chunks_completeness
-from leyla.blocks.cp2k_to_ase.outlier_filter import run_outlier_filter
+from leyla.blocks.cp2k_to_ase.outlier_filter import _resolve_reference_dataset_path, run_outlier_filter
 from leyla.core.colvar import parse_xyz_comment_kv
 from leyla.core.config import load_config
 from leyla.core.utils import natural_sort_key, write_text_lf
@@ -267,13 +267,50 @@ def _stream_frames_by_source(extxyz_path: Path) -> list[tuple[str | None, list[s
     return frames
 
 
+def _resolve_fallback_reference_dataset(cfg: dict[str, Any], work_dir: Path) -> Path | None:
+    """Find an existing fallback reference dataset from mace_training.train_file or soap_filter.training_data_file."""
+    blocks = cfg.get("blocks", {})
+    candidates: list[Any] = [
+        blocks.get("mace_training", {}).get("common_args", {}).get("train_file"),
+        blocks.get("soap_filter", {}).get("training_data_file"),
+    ]
+    roots = [work_dir.parent, work_dir]
+    for raw in candidates:
+        if not raw or not str(raw).strip():
+            continue
+        p = Path(str(raw).strip())
+        if p.is_absolute() and p.is_file():
+            return p
+        for r in roots:
+            cand = r / p
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def _append_reference_dataset_atomically(
+    final_output_path: Path,
+    ref_path: Path,
+) -> None:
+    """Write `ref_path + final_output_path` atomically (LF) without modifying `ref_path`."""
+    ref_text = ref_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    new_text = final_output_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    if ref_text and not ref_text.endswith("\n"):
+        ref_text += "\n"
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    tmp_path = final_output_path.with_name(final_output_path.name + ".merged_ref.tmp")
+    write_text_lf(tmp_path, ref_text + new_text)
+    tmp_path.replace(final_output_path)
+
+
 def _write_source_split_outputs(
     *,
     final_output_path: Path,
     work_dir: Path,
     outlier_filter_cfg: dict[str, Any] | None,
 ) -> None:
-    """When COLVAR-selected frames exist, write `new_frames_soap.extxyz`, `new_frames_colvar.extxyz`, and source stats."""
+    """When COLVAR-selected frames exist, write source-split extxyz files and source stats."""
     surviving = _stream_frames_by_source(final_output_path)
     rejected_name = str(
         (outlier_filter_cfg or {}).get("rejected_file", "rejected_outliers.extxyz")
@@ -283,39 +320,56 @@ def _write_source_split_outputs(
     has_colvar = any(src == "colvar" for src, _ in surviving) or any(
         src == "colvar" for src, _ in rejected
     )
-    if not has_colvar:
+    has_refine = any(src == "colvar_refine" for src, _ in surviving) or any(
+        src == "colvar_refine" for src, _ in rejected
+    )
+    if not has_colvar and not has_refine:
         return
 
     soap_lines: list[str] = []
     colvar_lines: list[str] = []
+    refine_lines: list[str] = []
     surv_soap = 0
     surv_colvar = 0
+    surv_refine = 0
     for src, flines in surviving:
         if src == "colvar":
             colvar_lines.extend(flines)
             surv_colvar += 1
+        elif src == "colvar_refine":
+            refine_lines.extend(flines)
+            surv_refine += 1
         elif src == "soap":
             soap_lines.extend(flines)
             surv_soap += 1
 
     rej_soap = sum(1 for src, _ in rejected if src == "soap")
     rej_colvar = sum(1 for src, _ in rejected if src == "colvar")
+    rej_refine = sum(1 for src, _ in rejected if src == "colvar_refine")
 
-    write_text_lf(work_dir / "new_frames_soap.extxyz", "\n".join(soap_lines) + ("\n" if soap_lines else ""))
-    write_text_lf(
-        work_dir / "new_frames_colvar.extxyz",
-        "\n".join(colvar_lines) + ("\n" if colvar_lines else ""),
-    )
+    if has_colvar:
+        write_text_lf(
+            work_dir / "new_frames_soap.extxyz",
+            "\n".join(soap_lines) + ("\n" if soap_lines else ""),
+        )
+        write_text_lf(
+            work_dir / "new_frames_colvar.extxyz",
+            "\n".join(colvar_lines) + ("\n" if colvar_lines else ""),
+        )
+    if has_refine:
+        write_text_lf(
+            work_dir / "new_frames_refine.extxyz",
+            "\n".join(refine_lines) + ("\n" if refine_lines else ""),
+        )
 
-    breakdown_block = "\n".join(
-        [
-            "",
-            "Source breakdown (selection_source):",
-            f"  soap   -> surviving={surv_soap}, rejected_outliers={rej_soap}",
-            f"  colvar -> surviving={surv_colvar}, rejected_outliers={rej_colvar}",
-            "",
-        ]
-    )
+    lines = ["", "Source breakdown (selection_source):"]
+    if has_colvar:
+        lines.append(f"  soap   -> surviving={surv_soap}, rejected_outliers={rej_soap}")
+        lines.append(f"  colvar -> surviving={surv_colvar}, rejected_outliers={rej_colvar}")
+    if has_refine:
+        lines.append(f"  colvar_refine -> surviving={surv_refine}, rejected_outliers={rej_refine}")
+    lines.append("")
+    breakdown_block = "\n".join(lines)
     if outlier_filter_cfg and outlier_filter_cfg.get("enabled"):
         summary_name = str(outlier_filter_cfg.get("summary_file", "outlier_filter_summary.txt"))
         summary_path = work_dir / summary_name
@@ -379,6 +433,8 @@ def process_cp2k_directories(
     outlier_filter_cfg: dict[str, Any] | None = None,
     fallback_e0s: Any = None,
     allow_partial_chunks: bool = False,
+    root_dir: str | Path | None = None,
+    fallback_reference_file: str | Path | None = None,
 ) -> Path:
     """Convert root/chunk_* and run_* CP2K subdirectories in order, attach metadata, and merge."""
     wdir = Path(work_dir)
@@ -484,14 +540,18 @@ def process_cp2k_directories(
                 print(f"    Error removing {cp_path}: {exc}")
 
     print("---------------------------------------------------")
+    resolved_ref_path: Path | None = None
     if outlier_filter_cfg and outlier_filter_cfg.get("enabled"):
         print("Running optional outlier filter on merged dataset...")
-        run_outlier_filter(
+        filter_res = run_outlier_filter(
             extxyz_path=final_output_path,
             work_dir=wdir,
             filter_cfg=outlier_filter_cfg,
             fallback_e0s=fallback_e0s,
+            root_dir=root_dir,
+            fallback_reference_file=fallback_reference_file,
         )
+        resolved_ref_path = filter_res.get("reference_dataset_file")
         print("---------------------------------------------------")
 
     _write_source_split_outputs(
@@ -499,6 +559,20 @@ def process_cp2k_directories(
         work_dir=wdir,
         outlier_filter_cfg=outlier_filter_cfg,
     )
+
+    if outlier_filter_cfg and outlier_filter_cfg.get("append_reference_after_filter"):
+        ref_to_append = resolved_ref_path
+        if ref_to_append is None:
+            ref_to_append = _resolve_reference_dataset_path(
+                outlier_filter_cfg.get("reference_dataset_file"),
+                fallback_reference_file,
+                root_dir=Path(root_dir) if root_dir is not None else None,
+                work_dir=wdir,
+            )
+        _append_reference_dataset_atomically(final_output_path, Path(ref_to_append))
+        print(
+            f"Unified dataset written (reference_pool + surviving new frames) -> {final_output_name}"
+        )
 
     print("Process completed successfully!")
     return final_output_path
@@ -525,8 +599,10 @@ def main(argv: list[str] | None = None) -> None:
         .get("E0s")
     )
 
+    work_dir = Path(".").resolve()
+    fallback_ref = _resolve_fallback_reference_dataset(cfg, work_dir)
     process_cp2k_directories(
-        work_dir=".",
+        work_dir=work_dir,
         final_output_name=blk_cfg["final_output_name"],
         files_to_keep=blk_cfg.get("files_to_keep", []),
         cp2k_output_name=blk_cfg.get("cp2k_output_name", "output"),
@@ -535,6 +611,8 @@ def main(argv: list[str] | None = None) -> None:
         outlier_filter_cfg=blk_cfg.get("outlier_filter"),
         fallback_e0s=fallback_e0s,
         allow_partial_chunks=bool(blk_cfg.get("allow_partial_chunks", False)),
+        root_dir=work_dir.parent,
+        fallback_reference_file=fallback_ref,
     )
 
 

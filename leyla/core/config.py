@@ -124,6 +124,9 @@ DEFAULT_OUTLIER_FILTER_CONFIG: dict[str, Any] = {
     "enabled": False,
     "method": "mad",
     "k": 3.0,
+    "mad_reference_mode": "batch_only",
+    "reference_dataset_file": None,
+    "append_reference_after_filter": False,
     "energy_mode": "energy_per_atom",
     "e0s_source": "auto",
     "max_force_threshold": None,
@@ -229,6 +232,38 @@ DEFAULT_COLVAR_VIZ_CONFIG: dict[str, Any] = {
         "out_filename": "cv_stratified_test.xyz",
         "write_pdb": False,
     },
+}
+
+DEFAULT_COLVAR_REFINE_CONFIG: dict[str, Any] = {
+    "dirname": "REFINEMENTS",
+    "colvar_file": "COLVAR",
+    "colvar_stride": 1,
+    "cv_columns": ["deep.node-0", "deep.node-1"],
+    "cv_space_id": None,
+    "cv_bounds": None,
+    "grid_spacing": None,
+    "n_bins": 40,
+    "source_traj": None,
+    "mae_errors_file": None,
+    "post_qbc_xyz": None,
+    "combine_mode": "or",
+    "mae_threshold_mode": "relative_mae",
+    "mae_relative_factor": 2.0,
+    "mae_mad_k": 3.0,
+    "min_mae_f": None,
+    "min_mae_e": None,
+    "mae_f_floor": 0.05,
+    "mae_e_floor": None,
+    "qbc_min": None,
+    "qbc_max": None,
+    "neighbor_radius": 0,
+    "frames_per_hotspot_cell": 2,
+    "max_added_frames": 100,
+    "strategy": "highest_safe_uncertainty",
+    "fallback_lowest_if_all_above_max": True,
+    "seed": 42,
+    "write_pdb": False,
+    "auto_submit": False,
 }
 
 DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
@@ -508,8 +543,22 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
                 merged_cv_viz[key] = copy.deepcopy(val)
 
     transversal["colvar_viz"] = merged_cv_viz
-    cfg["transversal"] = transversal
     blocks["colvar_viz"] = copy.deepcopy(merged_cv_viz)
+
+    # Merge Spec 10c transversal.colvar_refine defaults (also mirrored into blocks.colvar_refine)
+    raw_cv_ref = transversal.get("colvar_refine")
+    if raw_cv_ref is None and isinstance(blocks.get("colvar_refine"), dict):
+        raw_cv_ref = blocks.get("colvar_refine")
+    if raw_cv_ref is None:
+        merged_cv_ref = copy.deepcopy(DEFAULT_COLVAR_REFINE_CONFIG)
+    else:
+        if not isinstance(raw_cv_ref, dict):
+            raise ConfigError("transversal.colvar_refine must be a mapping.")
+        merged_cv_ref = copy.deepcopy(DEFAULT_COLVAR_REFINE_CONFIG)
+        merged_cv_ref.update(copy.deepcopy(raw_cv_ref))
+    transversal["colvar_refine"] = merged_cv_ref
+    cfg["transversal"] = transversal
+    blocks["colvar_refine"] = copy.deepcopy(merged_cv_ref)
 
     cfg["blocks"] = blocks
     return cfg
@@ -777,6 +826,23 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 f"blocks.cp2k_to_ase.outlier_filter.max_force_threshold={max_force!r} "
                 "must be null or a positive number."
             )
+        mad_ref_mode = str(of_cfg.get("mad_reference_mode", "batch_only")).strip().lower()
+        if mad_ref_mode not in ("batch_only", "reference_pool"):
+            raise ConfigError(
+                f"blocks.cp2k_to_ase.outlier_filter.mad_reference_mode='{mad_ref_mode}' is invalid "
+                "(expected 'batch_only' or 'reference_pool')."
+            )
+        ref_ds = of_cfg.get("reference_dataset_file")
+        if ref_ds is not None and (not isinstance(ref_ds, str) or not ref_ds.strip()):
+            raise ConfigError(
+                "blocks.cp2k_to_ase.outlier_filter.reference_dataset_file must be null or a non-empty string."
+            )
+        if "append_reference_after_filter" in of_cfg and not isinstance(
+            of_cfg["append_reference_after_filter"], bool
+        ):
+            raise ConfigError(
+                "blocks.cp2k_to_ase.outlier_filter.append_reference_after_filter must be a boolean."
+            )
 
     mace_cfg = blocks.get("mace_training")
     if mace_cfg and "runs" in mace_cfg:
@@ -1001,6 +1067,69 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(
                 "transversal.colvar_viz.stratified_test.out_filename must be a non-empty string."
             )
+
+    cv_ref_cfg = blocks.get("colvar_refine")
+    if cv_ref_cfg:
+        _validate_cv_common_fields("transversal.colvar_refine", cv_ref_cfg)
+        for bkey in ("fallback_lowest_if_all_above_max", "write_pdb", "auto_submit"):
+            if bkey in cv_ref_cfg and not isinstance(cv_ref_cfg[bkey], bool):
+                raise ConfigError(f"transversal.colvar_refine.{bkey} must be a boolean.")
+        comb_mode = str(cv_ref_cfg.get("combine_mode", "or")).strip().lower()
+        if comb_mode not in ("or", "and"):
+            raise ConfigError(
+                f"transversal.colvar_refine.combine_mode='{comb_mode}' is invalid "
+                "(expected 'or' or 'and')."
+            )
+        mae_mode = str(cv_ref_cfg.get("mae_threshold_mode", "relative_mae")).strip().lower()
+        if mae_mode not in ("relative_mae", "mad", "absolute"):
+            raise ConfigError(
+                f"transversal.colvar_refine.mae_threshold_mode='{mae_mode}' is invalid "
+                "(expected 'relative_mae', 'mad', or 'absolute')."
+            )
+        for pkey in ("mae_relative_factor", "mae_mad_k"):
+            pval = cv_ref_cfg.get(pkey)
+            if isinstance(pval, bool) or not isinstance(pval, (int, float)) or float(pval) <= 0.0:
+                raise ConfigError(
+                    f"transversal.colvar_refine.{pkey}={pval!r} must be a positive number."
+                )
+        for nnkey in ("mae_f_floor", "mae_e_floor", "min_mae_f", "min_mae_e", "qbc_min", "qbc_max"):
+            v = cv_ref_cfg.get(nnkey)
+            if v is not None and (
+                isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) < 0.0
+            ):
+                raise ConfigError(
+                    f"transversal.colvar_refine.{nnkey}={v!r} must be null or a non-negative number."
+                )
+        if (
+            cv_ref_cfg.get("qbc_min") is not None
+            and cv_ref_cfg.get("qbc_max") is not None
+            and float(cv_ref_cfg["qbc_min"]) > float(cv_ref_cfg["qbc_max"])
+        ):
+            raise ConfigError("transversal.colvar_refine.qbc_min cannot exceed qbc_max.")
+        nr = cv_ref_cfg.get("neighbor_radius", 0)
+        if isinstance(nr, bool) or not isinstance(nr, int) or nr < 0:
+            raise ConfigError(
+                f"transversal.colvar_refine.neighbor_radius={nr!r} must be an integer >= 0."
+            )
+        fph = cv_ref_cfg.get("frames_per_hotspot_cell", 2)
+        if isinstance(fph, bool) or not isinstance(fph, int) or fph < 1:
+            raise ConfigError(
+                f"transversal.colvar_refine.frames_per_hotspot_cell={fph!r} must be an integer >= 1."
+            )
+        ma_f = cv_ref_cfg.get("max_added_frames")
+        if ma_f is not None and (isinstance(ma_f, bool) or not isinstance(ma_f, int) or ma_f < 1):
+            raise ConfigError(
+                f"transversal.colvar_refine.max_added_frames={ma_f!r} must be null or an integer >= 1."
+            )
+        r_strat = str(cv_ref_cfg.get("strategy", "highest_safe_uncertainty")).strip()
+        if r_strat not in ("highest_safe_uncertainty", "random"):
+            raise ConfigError(
+                f"transversal.colvar_refine.strategy='{r_strat}' is invalid "
+                "(expected 'highest_safe_uncertainty' or 'random')."
+            )
+        r_seed = cv_ref_cfg.get("seed", 42)
+        if isinstance(r_seed, bool) or not isinstance(r_seed, int):
+            raise ConfigError(f"transversal.colvar_refine.seed={r_seed!r} must be an integer.")
 
 
 def resolve_env_activate(

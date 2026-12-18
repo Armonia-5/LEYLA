@@ -241,6 +241,12 @@ blocks:
       # "std" (classic: mean +/- k*sigma)
       method: "mad"
       k: 3.0                            # Threshold multiplier (e.g., 3.0, 3.5, 4.0)
+      # Reference pool for median/MAD estimation:
+      # "batch_only" (V1/Spec 1 default: stats on new batch alone)
+      # "reference_pool" (Spec 10c: stats on read-only reference_dataset_file + new batch; rejects only new frames)
+      mad_reference_mode: "batch_only"
+      reference_dataset_file: null      # Read-only reference extxyz (auto-fallback to train_file when null)
+      append_reference_after_filter: false  # If true, outputs reference + surviving new frames into final_output_name
       # "energy_per_atom" (E/N in eV/atom; invariant when atom count N is constant)
       # "formation_energy_per_atom" ((E - sum E0)/N; required when frames have varying stoichiometry/N)
       energy_mode: "energy_per_atom"
@@ -439,3 +445,35 @@ transversal:
       seed: 42
       out_filename: "cv_stratified_test.xyz"
       write_pdb: false                  # Set true to also write .pdb via ASE (exact triclinic cells)
+
+  # Targeted CV hotspot refinement rounds -> isolated REFINEMENTS/round_XX/ workspaces (Spec 10c)
+  colvar_refine:
+    dirname: "REFINEMENTS"
+    colvar_file: "COLVAR"
+    colvar_stride: 1
+    cv_columns: ["deep.node-0", "deep.node-1"]
+    cv_space_id: null
+    cv_bounds: null
+    grid_spacing: null
+    n_bins: 40
+    source_traj: null                   # Auto default: Step 1 output (01_LAMMPS_TO_XYZ/traj.xyz)
+    mae_errors_file: null               # Path to MAE_EVAL/**/per_frame_errors.dat (meV/A auto-converted to eV/A)
+    post_qbc_xyz: null                  # Path to post-training QBC uncertainty XYZ (warns if inside Step 2 dir)
+    combine_mode: "or"                  # "or" (union) | "and" (intersection) when both MAE and QBC are set
+    mae_threshold_mode: "relative_mae"  # "relative_mae" | "mad" | "absolute"
+    mae_relative_factor: 2.0            # Used when mae_threshold_mode == "relative_mae"
+    mae_mad_k: 3.0                      # Used when mae_threshold_mode == "mad" (median + k*1.4826*MAD)
+    min_mae_f: null                     # Optional explicit force MAE threshold [eV/A] for "absolute" mode
+    min_mae_e: null                     # Optional explicit energy error threshold [eV/atom]
+    mae_f_floor: 0.05                   # Protective minimum force MAE floor [eV/A] against false positives
+    mae_e_floor: null                   # Optional energy error floor [eV/atom]
+    qbc_min: null                       # null inherits blocks.mace_uncertainty.threshold_min / threshold
+    qbc_max: null                       # null inherits blocks.mace_uncertainty.threshold_max
+    neighbor_radius: 0                  # Chebyshev grid radius expanding around hotspot cells
+    frames_per_hotspot_cell: 2          # Max unseen frames picked per hotspot cell
+    max_added_frames: 100               # Global cap per refinement round (null = unlimited)
+    strategy: "highest_safe_uncertainty"  # "highest_safe_uncertainty" | "random"
+    fallback_lowest_if_all_above_max: true
+    seed: 42
+    write_pdb: false                    # Set true to also export candidates_for_cp2k.pdb via ASE
+    auto_submit: false                  # false = print ready command; true = launch Steps 4 -> 8 inside round_XX/

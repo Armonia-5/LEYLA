@@ -38,6 +38,11 @@ class Cp2kReftrajBlock(BaseBlock):
     default_dirname = "04_REFTRAJ"
 
     def _resolve_traj_input(self, ctx: BlockContext) -> Path:
+        blk_cfg = self.get_block_config(ctx)
+        explicit_input_traj = blk_cfg.get("input_traj")
+        if explicit_input_traj and str(explicit_input_traj).strip():
+            fallback = find_file(str(explicit_input_traj).strip(), ctx.root_dir, ctx.src_dir)
+            return self.resolve_input(ctx, "traj_xyz", fallback)
         fill_cfg = ctx.config.get("blocks", {}).get("colvar_fill", {})
         if bool(fill_cfg.get("enabled", False)):
             fill_dir = str(fill_cfg.get("dirname") or "03B_COLVAR_FILL")

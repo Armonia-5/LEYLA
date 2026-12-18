@@ -175,6 +175,7 @@ class BlockRegistry:
 def get_default_registry() -> BlockRegistry:
     """Build and return the default BlockRegistry containing all built-in LEYLA blocks."""
     from leyla.blocks.colvar_fill.block import ColvarFillBlock
+    from leyla.blocks.colvar_refine.block import ColvarRefineBlock
     from leyla.blocks.colvar_viz.block import ColvarVizBlock
     from leyla.blocks.cp2k_reftraj.block import Cp2kReftrajBlock
     from leyla.blocks.cp2k_to_ase.block import Cp2kToAseBlock
@@ -198,4 +199,5 @@ def get_default_registry() -> BlockRegistry:
     registry.register(ModelExportBlock)
     registry.register(MaeEvalBlock)
     registry.register(ColvarVizBlock)
+    registry.register(ColvarRefineBlock)
     return registry
