@@ -11,7 +11,7 @@ from leyla.core.orchestrator import PipelineOrchestrator
 from leyla.core.registry import ContractValidationError, get_default_registry
 
 
-def test_leyla_list_outputs_all_seven_blocks(capsys):
+def test_leyla_list_outputs_all_eight_blocks(capsys):
     exit_code = cli_main(["list"])
     assert exit_code == 0
     captured = capsys.readouterr().out
@@ -23,6 +23,7 @@ def test_leyla_list_outputs_all_seven_blocks(capsys):
         "cp2k_to_ase",
         "mace_training",
         "model_selection",
+        "model_export",
     ):
         assert name in captured
     assert "MAIN PIPELINE BLOCKS:" in captured
@@ -35,7 +36,8 @@ def test_leyla_list_outputs_all_seven_blocks(capsys):
         ["lammps_to_xyz", "soap_filter"],
         ["lammps_to_xyz", "cp2k_reftraj"],
         ["mace_uncertainty", "cp2k_reftraj"],
-        ["lammps_to_xyz", "mace_uncertainty", "soap_filter", "cp2k_reftraj", "cp2k_to_ase", "mace_training", "model_selection"],
+        ["model_selection", "model_export"],
+        ["lammps_to_xyz", "mace_uncertainty", "soap_filter", "cp2k_reftraj", "cp2k_to_ase", "mace_training", "model_selection", "model_export"],
     ],
 )
 def test_valid_block_skips_pass_contract_validation(sequence):

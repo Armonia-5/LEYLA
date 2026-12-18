@@ -21,7 +21,7 @@
 source "${LEYLA_VENV:-/leonardo/home/userexternal/amorittu/LEYLA_V3/LEYLA_OPT}/bin/activate"
 
 # ==============================================================================
-# Canonical LEYLA V2 Main Pipeline Blocks (in order 1..7):
+# Canonical LEYLA V2 Main Pipeline Blocks (in order 1..8):
 #   1. lammps_to_xyz     (01_LAMMPS_TO_XYZ)  : raw_lammps     -> traj_xyz
 #   2. mace_uncertainty  (02_MACE_CALCULATOR): traj_xyz       -> traj_xyz
 #   3. soap_filter       (03_SOAP)           : traj_xyz       -> traj_xyz
@@ -29,13 +29,19 @@ source "${LEYLA_VENV:-/leonardo/home/userexternal/amorittu/LEYLA_V3/LEYLA_OPT}/b
 #   5. cp2k_to_ase       (05_XYZ_TO_ASE)     : cp2k_outputs   -> labeled_extxyz
 #   6. mace_training     (06_MACE_TRAINING)  : labeled_extxyz -> trained_models
 #   7. model_selection   (MODEL)             : trained_models -> selected_model
+#   8. model_export      (08_MODEL_EXPORT)   : selected_model -> exported_models
+#
+# Transversal Blocks:
+#   - mae_eval           (MAE_EVAL)          : (-)            -> mae_report
 #
 # CLI Examples:
 #   leyla list
-#   leyla run --from lammps_to_xyz --to model_selection --config leyla_config.yaml --dry-run
-#   leyla run --from soap_filter --to model_selection --config leyla_config.yaml
+#   leyla check --config leyla_config.yaml
+#   leyla run --from lammps_to_xyz --to model_export --config leyla_config.yaml --dry-run
+#   leyla run --from soap_filter --to model_export --config leyla_config.yaml
 #   leyla run --blocks lammps_to_xyz soap_filter cp2k_reftraj --config leyla_config.yaml
-#   leyla run --start 1 --end 7 --config leyla_config.yaml
+#   leyla run --blocks model_export --config leyla_config.yaml
+#   leyla run --start 1 --end 8 --config leyla_config.yaml
 # ==============================================================================
 
-leyla run --from lammps_to_xyz --to model_selection --config leyla_config.yaml
+leyla run --from lammps_to_xyz --to model_export --config leyla_config.yaml

@@ -43,15 +43,15 @@ def _add_selector_arguments(parser: argparse.ArgumentParser) -> None:
         "--start",
         type=int,
         default=None,
-        choices=range(1, 8),
-        help="Legacy 1-based starting step (1-7)",
+        choices=range(1, 9),
+        help="Legacy 1-based starting step (1-8)",
     )
     parser.add_argument(
         "--end",
         type=int,
         default=None,
-        choices=range(1, 8),
-        help="Legacy 1-based ending step (1-7)",
+        choices=range(1, 9),
+        help="Legacy 1-based ending step (1-8)",
     )
     parser.add_argument(
         "--config",

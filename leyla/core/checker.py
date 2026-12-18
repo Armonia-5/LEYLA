@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from leyla.blocks.cp2k_to_ase.outlier_filter import Z_TO_SYMBOL, parse_e0s
+from leyla.blocks.model_export.worker import resolve_atomic_numbers
 from leyla.core.config import ConfigError, load_config
 from leyla.core.registry import ContractValidationError, get_default_registry
 from leyla.core.utils import to_posix_path
@@ -489,6 +490,54 @@ def run_preflight_checks(
                             ),
                         )
                     )
+
+    # Check Step 8: model_export formats, explicit model paths, and Symmetrix atomic_numbers
+    if "model_export" in resolved_blocks and "model_export" in blocks_cfg:
+        me_cfg = blocks_cfg["model_export"]
+        me_dir = r_dir / me_cfg.get("dirname", "08_MODEL_EXPORT")
+        formats = [str(f).strip() for f in me_cfg.get("formats", [])]
+        valid_formats = {"lammps_pt", "symmetrix"}
+        if not formats or any(f not in valid_formats for f in formats):
+            issues.append(
+                CheckIssue(
+                    severity="ERROR",
+                    category="parameters",
+                    block="model_export",
+                    message=(
+                        f"blocks.model_export.formats={formats!r} must be non-empty "
+                        "and contain only 'lammps_pt' and/or 'symmetrix'."
+                    ),
+                )
+            )
+
+        for entry in me_cfg.get("models", []):
+            raw_path = str(entry.get("path", "")).strip()
+            if raw_path and raw_path.lower() != "auto":
+                if _find_in_root_or_block(raw_path, r_dir, me_dir) is None:
+                    issues.append(
+                        CheckIssue(
+                            severity="ERROR",
+                            category="inputs",
+                            block="model_export",
+                            message=(
+                                f"Explicit model file '{raw_path}' for label '{entry.get('label')}' "
+                                f"not found in {to_posix_path(r_dir)} or {to_posix_path(me_dir)}."
+                            ),
+                        )
+                    )
+
+        if "symmetrix" in formats:
+            try:
+                resolve_atomic_numbers(cfg)
+            except ValueError as exc:
+                issues.append(
+                    CheckIssue(
+                        severity="ERROR",
+                        category="chemistry",
+                        block="model_export",
+                        message=str(exc),
+                    )
+                )
 
     return CheckReport(
         config_path=cfg_path,

@@ -290,6 +290,33 @@ blocks:
     summary_file: "model_selection_summary.txt"
 
   ##############################################
+  # BLOCK 8: MODEL EXPORT (LAMMPS .pt & SYMMETRIX) (Spec 6)
+  model_export:
+    dirname: "08_MODEL_EXPORT"
+    formats: ["lammps_pt", "symmetrix"]  # One or both: "lammps_pt", "symmetrix"
+    models:
+      - path: "auto"              # "auto" inherits the winning .model from MODEL/ (model_selection)
+        label: "best_model"       # Clean prefix for exported files
+        head: "Default"           # Multi-head key for LAMMPS_MACE (null for single-head/foundation)
+    lammps_pt:
+      convert_cueq_to_e3nn: true  # Automatically convert cuEq layers -> e3nn before jit.compile
+      dtype: "float64"            # "float64" (recommended) or "float32"
+      verify_reload: true         # Verify torch.jit.load(...) immediately after saving
+    symmetrix:
+      executable: "symmetrix_extract_mace"
+      atomic_numbers: "auto"      # "auto" reads mace_training.common_args.atomic_numbers or system.xyz_elements
+      extra_args: []              # Optional extra CLI flags
+    slurm:
+      profile: "gpu_boost"
+      gres: "gpu:1"
+      cpus_per_task: 8
+      time: "00:30:00"
+      qos: "boost_qos_dbg"
+      job_name: "model_export"
+      output: "model_export.out"
+      error: "model_export.err"
+
+  ##############################################
   # TRANSVERSAL BLOCK: MAE / RMSE EVALUATION (Spec 5)
   mae_eval:
     dirname: "MAE_EVAL"

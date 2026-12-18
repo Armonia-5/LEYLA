@@ -12,6 +12,7 @@ MAIN_PIPELINE_ORDER: tuple[str, ...] = (
     "cp2k_to_ase",
     "mace_training",
     "model_selection",
+    "model_export",
 )
 
 
@@ -95,7 +96,7 @@ class BlockRegistry:
         return main_names[start_idx : end_idx + 1]
 
     def resolve_legacy_range(self, start: int, end: int) -> list[str]:
-        """Resolve legacy 1-based step indices (1-7) to canonical block names."""
+        """Resolve legacy 1-based step indices (1-8) to canonical block names."""
         main_names = self.main_pipeline_names()
         max_step = len(main_names)
         if start < 1 or end < 1 or start > max_step or end > max_step or start > end:
@@ -168,6 +169,7 @@ def get_default_registry() -> BlockRegistry:
     from leyla.blocks.mace_training.block import MaceTrainingBlock
     from leyla.blocks.mace_uncertainty.block import MaceUncertaintyBlock
     from leyla.blocks.mae_eval.block import MaeEvalBlock
+    from leyla.blocks.model_export.block import ModelExportBlock
     from leyla.blocks.model_selection.block import ModelSelectionBlock
     from leyla.blocks.soap_filter.block import SoapFilterBlock
 
@@ -179,5 +181,6 @@ def get_default_registry() -> BlockRegistry:
     registry.register(Cp2kToAseBlock)
     registry.register(MaceTrainingBlock)
     registry.register(ModelSelectionBlock)
+    registry.register(ModelExportBlock)
     registry.register(MaeEvalBlock)
     return registry

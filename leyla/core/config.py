@@ -202,6 +202,38 @@ DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
     },
 }
 
+DEFAULT_MODEL_EXPORT_CONFIG: dict[str, Any] = {
+    "dirname": "08_MODEL_EXPORT",
+    "formats": ["lammps_pt", "symmetrix"],
+    "models": [
+        {
+            "path": "auto",
+            "label": "best_model",
+            "head": "Default",
+        }
+    ],
+    "lammps_pt": {
+        "convert_cueq_to_e3nn": True,
+        "dtype": "float64",
+        "verify_reload": True,
+    },
+    "symmetrix": {
+        "executable": "symmetrix_extract_mace",
+        "atomic_numbers": "auto",
+        "extra_args": [],
+    },
+    "slurm": {
+        "profile": "gpu_boost",
+        "gres": "gpu:1",
+        "cpus_per_task": 8,
+        "time": "00:30:00",
+        "qos": "boost_qos_dbg",
+        "job_name": "model_export",
+        "output": "model_export.out",
+        "error": "model_export.err",
+    },
+}
+
 
 def _default_cluster_config() -> dict[str, Any]:
     return {
@@ -288,6 +320,25 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     ms_cfg = blocks.setdefault("model_selection", {})
     ms_cfg.setdefault("log_file", "auto")
     ms_cfg.setdefault("summary_file", "model_selection_summary.txt")
+
+    # Merge Spec 6 model_export defaults (always available as Step 8 of main pipeline)
+    raw_me = blocks.get("model_export")
+    if raw_me is None:
+        blocks["model_export"] = copy.deepcopy(DEFAULT_MODEL_EXPORT_CONFIG)
+    else:
+        if not isinstance(raw_me, dict):
+            raise ConfigError("blocks.model_export must be a mapping.")
+        merged_me = copy.deepcopy(DEFAULT_MODEL_EXPORT_CONFIG)
+        for key, val in raw_me.items():
+            if key in ("lammps_pt", "symmetrix", "slurm"):
+                if not isinstance(val, dict):
+                    raise ConfigError(f"blocks.model_export.{key} must be a mapping.")
+                merged_sub = copy.deepcopy(merged_me[key])
+                merged_sub.update(copy.deepcopy(val))
+                merged_me[key] = merged_sub
+            else:
+                merged_me[key] = copy.deepcopy(val)
+        blocks["model_export"] = merged_me
 
     # Merge Spec 5 mae_eval nested defaults when mae_eval is configured
     if "mae_eval" in blocks and isinstance(blocks["mae_eval"], dict):
@@ -552,6 +603,66 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(
                 f"blocks.mae_eval.analysis.n_worst={n_worst!r} must be a non-negative integer."
             )
+
+    me_cfg = blocks.get("model_export")
+    if me_cfg:
+        formats = me_cfg.get("formats")
+        if not isinstance(formats, list) or not formats:
+            raise ConfigError("blocks.model_export.formats must be a non-empty list.")
+        for fmt in formats:
+            if str(fmt).strip() not in ("lammps_pt", "symmetrix"):
+                raise ConfigError(
+                    f"blocks.model_export.formats contains invalid format '{fmt}' "
+                    "(expected 'lammps_pt' or 'symmetrix')."
+                )
+
+        me_models = me_cfg.get("models")
+        if not isinstance(me_models, list) or not me_models:
+            raise ConfigError("blocks.model_export.models must be a non-empty list.")
+        for idx, entry in enumerate(me_models):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"blocks.model_export.models[{idx}] must be a mapping.")
+            for req in ("path", "label"):
+                val = entry.get(req)
+                if not isinstance(val, str) or not val.strip():
+                    raise ConfigError(
+                        f"blocks.model_export.models[{idx}].{req} must be a non-empty string."
+                    )
+
+        lmp_pt = me_cfg.get("lammps_pt", {})
+        if not isinstance(lmp_pt, dict):
+            raise ConfigError("blocks.model_export.lammps_pt must be a mapping.")
+        pt_dtype = str(lmp_pt.get("dtype", "float64")).strip()
+        if pt_dtype not in ("float64", "float32"):
+            raise ConfigError(
+                f"blocks.model_export.lammps_pt.dtype='{pt_dtype}' is invalid "
+                "(expected 'float64' or 'float32')."
+            )
+        for bool_k in ("convert_cueq_to_e3nn", "verify_reload"):
+            if bool_k in lmp_pt and not isinstance(lmp_pt[bool_k], bool):
+                raise ConfigError(
+                    f"blocks.model_export.lammps_pt.{bool_k} must be a boolean."
+                )
+
+        sym_cfg = me_cfg.get("symmetrix", {})
+        if not isinstance(sym_cfg, dict):
+            raise ConfigError("blocks.model_export.symmetrix must be a mapping.")
+        exe = sym_cfg.get("executable", "symmetrix_extract_mace")
+        if not isinstance(exe, str) or not exe.strip():
+            raise ConfigError("blocks.model_export.symmetrix.executable must be a non-empty string.")
+        an = sym_cfg.get("atomic_numbers", "auto")
+        if an is not None and not (isinstance(an, str) and an.strip().lower() == "auto"):
+            if not isinstance(an, list) or not an or any(
+                isinstance(z, bool) or not isinstance(z, int) or not (1 <= z <= 118)
+                for z in an
+            ):
+                raise ConfigError(
+                    f"blocks.model_export.symmetrix.atomic_numbers={an!r} must be 'auto' "
+                    "or a non-empty list of atomic numbers in 1..118."
+                )
+        extra_args = sym_cfg.get("extra_args", [])
+        if not isinstance(extra_args, list) or any(not isinstance(a, str) for a in extra_args):
+            raise ConfigError("blocks.model_export.symmetrix.extra_args must be a list of strings.")
 
 
 def resolve_env_activate(
