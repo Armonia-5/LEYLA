@@ -166,6 +166,12 @@ DEFAULT_CP2K_TO_ASE_DEFAULTS: dict[str, Any] = {
     "allow_partial_chunks": False,
 }
 
+DEFAULT_PROJECT_CONFIG: dict[str, str] = {
+    "name": "",
+    "generation": "",
+    "notes": "",
+}
+
 DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
     "dirname": "MAE_EVAL",
     "test_set": {
@@ -267,6 +273,18 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError("YAML root must be a mapping/dictionary.")
 
     cfg = copy.deepcopy(raw_cfg)
+
+    raw_project = cfg.get("project")
+    if raw_project is None:
+        cfg["project"] = copy.deepcopy(DEFAULT_PROJECT_CONFIG)
+    elif isinstance(raw_project, dict):
+        norm_project = copy.deepcopy(DEFAULT_PROJECT_CONFIG)
+        for pk in ("name", "generation", "notes"):
+            pv = raw_project.get(pk)
+            norm_project[pk] = "" if pv is None else str(pv)
+        cfg["project"] = norm_project
+    else:
+        raise ConfigError("'project' section must be a mapping.")
 
     cluster = _default_cluster_config()
     if "cluster" in cfg and isinstance(cfg["cluster"], dict):

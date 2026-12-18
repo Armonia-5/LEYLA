@@ -14,6 +14,7 @@ from leyla.core.config import ConfigError, load_config
 from leyla.core.monitor import collect_monitor_snapshot, format_monitor_report
 from leyla.core.orchestrator import PipelineOrchestrator
 from leyla.core.registry import ContractValidationError, get_default_registry
+from leyla.core.state import collect_status_report, format_status_report
 from leyla.core.utils import find_file, log, print_banner
 
 
@@ -152,6 +153,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable calling squeue (pure log inspection)",
     )
     monitor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Inspect provenance state (leyla_state.json), config drift, and Frame Funnel",
+    )
+    status_parser.add_argument(
+        "--config",
+        type=str,
+        default="leyla_config.yaml",
+        help="Path to YAML configuration file",
+    )
+    status_parser.add_argument(
+        "--root",
+        type=str,
+        default=".",
+        help="Working root directory containing step folders (default: current directory)",
+    )
+    status_parser.add_argument(
+        "--sync",
+        action="store_true",
+        help="Consolidate on-disk artifacts/metrics atomically into leyla_state.json",
+    )
+    status_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output",
@@ -311,6 +339,34 @@ def handle_monitor(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_status(args: argparse.Namespace) -> int:
+    root_dir = Path(args.root).resolve()
+    src_dir = Path(__file__).resolve().parents[1]
+    config_path = find_file(args.config, root_dir, src_dir)
+
+    if not config_path.exists():
+        log(f"Configuration file '{config_path}' not found!", "ERROR")
+        return 1
+
+    try:
+        cfg = load_config(config_path)
+    except (ConfigError, FileNotFoundError) as exc:
+        log(str(exc), "ERROR")
+        return 1
+
+    report = collect_status_report(
+        cfg=cfg,
+        root_dir=root_dir,
+        config_path=config_path,
+        sync=bool(args.sync),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_status_report(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -329,6 +385,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_check(args)
     if args.command == "monitor":
         return handle_monitor(args)
+    if args.command == "status":
+        return handle_status(args)
 
     parser.print_help()
     return 0

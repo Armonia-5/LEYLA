@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Sequence
+import uuid
 
 from leyla.blocks.base import BlockContext, BlockResult, format_artifact_summary
 from leyla.core.registry import BlockRegistry
 from leyla.core.slurm import SlurmRunner
+from leyla.core.state import record_block_execution
 from leyla.core.utils import log, to_posix_path
 
 
@@ -99,6 +101,7 @@ class PipelineOrchestrator:
         produced: dict[str, Path] = dict(initial_inputs or {})
         results: list[BlockResult] = []
         prev_job_ids: list[str] = []
+        invocation_id = uuid.uuid4().hex[:12]
 
         for idx, name in enumerate(block_names):
             block = self.registry.get(name)
@@ -117,10 +120,38 @@ class PipelineOrchestrator:
                 slurm_dependency=dep_str,
             )
 
-            result = block.run(ctx)
+            try:
+                result = block.run(ctx)
+            except Exception:
+                if not self.dry_run:
+                    record_block_execution(
+                        self.root_dir,
+                        config=self.config,
+                        config_path=self.config_path,
+                        block_name=block.name,
+                        work_dir=work_dir,
+                        status="FAILED",
+                        job_ids=(),
+                        invocation_id=invocation_id,
+                    )
+                raise
+
             results.append(result)
             produced.update(result.artifacts)
             prev_job_ids = result.job_ids
+
+            if not self.dry_run:
+                recorded_status = "SUBMITTED" if result.job_ids else "DONE"
+                record_block_execution(
+                    self.root_dir,
+                    config=self.config,
+                    config_path=self.config_path,
+                    block_name=block.name,
+                    work_dir=work_dir,
+                    status=recorded_status,
+                    job_ids=result.job_ids,
+                    invocation_id=invocation_id,
+                )
 
         if self.dry_run:
             self._print_dry_run_summary(results)

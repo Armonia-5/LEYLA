@@ -3,6 +3,11 @@
 # Centralized SLURM profiles + auto environment resolution + modular blocks
 ################################################################################
 
+project:
+  name: ""                      # Optional run name (e.g., "CHA_MeOH_450K")
+  generation: ""                # Optional AL generation tag (e.g., "Gen2 - AL cycle 1")
+  notes: ""                     # Optional notes on reaction, conditions, or goal
+
 cluster:
   env_activate: "auto"          # Resolves automatically to <sys.prefix>/bin/activate
   python_bin: "auto"            # Resolves automatically to sys.executable

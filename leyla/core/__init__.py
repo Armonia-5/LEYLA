@@ -31,6 +31,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "format_check_report": ("leyla.core.checker", "format_check_report"),
     "collect_monitor_snapshot": ("leyla.core.monitor", "collect_monitor_snapshot"),
     "format_monitor_report": ("leyla.core.monitor", "format_monitor_report"),
+    "build_frame_funnel": ("leyla.core.state", "build_frame_funnel"),
+    "collect_status_report": ("leyla.core.state", "collect_status_report"),
+    "compute_file_sha256": ("leyla.core.state", "compute_file_sha256"),
+    "format_status_report": ("leyla.core.state", "format_status_report"),
+    "load_state": ("leyla.core.state", "load_state"),
+    "record_block_execution": ("leyla.core.state", "record_block_execution"),
+    "save_state_atomic": ("leyla.core.state", "save_state_atomic"),
 }
 
 __all__ = sorted(_EXPORTS)
