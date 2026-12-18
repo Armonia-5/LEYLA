@@ -93,6 +93,9 @@ _HARD_PROTECTED_EXACT_NAMES = frozenset(
         "chunks_manifest.json",
         "chunk_status.json",
         "skipped_frames.txt",
+        "colvar_viz_results.json",
+        "colvar_viz_summary.txt",
+        "replot_colvar.py",
     }
 )
 _HARD_PROTECTED_SUFFIXES: tuple[str, ...] = (
@@ -177,6 +180,23 @@ def is_hard_protected(
             .get("final_output_name", "all_data_active_learning.extxyz")
         )
         if name in (final_name, "all_data.extxyz"):
+            return True
+
+    # Protect COLVAR_VIZ plots, .dat tables, replot_colvar.py, reports, and stratified test sets
+    cv_dir = block_dirs.get("colvar_viz")
+    if cv_dir is not None and _is_within_dir(path, cv_dir):
+        if ".tmp." in name:
+            return False
+        if name.endswith(".png") or name.endswith(".dat") or name.startswith("cv_stratified_test."):
+            return True
+        st_name = str(
+            cfg.get("blocks", {})
+            .get("colvar_viz", {})
+            .get("stratified_test", {})
+            .get("out_filename", "cv_stratified_test.xyz")
+        )
+        st_stem = Path(st_name).stem
+        if name in (st_name, f"{st_stem}.mapping.txt", f"{st_stem}.pdb"):
             return True
 
     return False

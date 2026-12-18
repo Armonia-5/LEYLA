@@ -374,3 +374,33 @@ blocks:
       job_name: "leyla_mae_eval"
       output: "mae_eval.out"
       error: "mae_eval.err"
+
+################################################################################
+# TRANSVERSAL SYNCHRONOUS TOOLS (run locally on login node, no SLURM job)
+################################################################################
+transversal:
+  colvar_viz:
+    dirname: "COLVAR_VIZ"
+    colvar_file: "COLVAR"               # Single or concatenated multi-walker PLUMED COLVAR path
+    colvar_stride: 1                    # Stride over non-comment COLVAR rows (1 = keep all)
+    cv_columns: ["deep.node-0", "deep.node-1"]  # '#! FIELDS' names OR 1-based column indices (1D, 2D, or 3D+)
+    plot_pairs: null                    # For 3+ CVs: e.g. [[0, 1], [0, 2]]; null plots all ordered pairs
+    cv_bounds: null                     # Optional [[min0, max0], [min1, max1], ...] zoom/filter; null = auto
+    grid_spacing: null                  # Optional [dx, dy, ...] binning step; null uses n_bins
+    n_bins: 40                          # Bins per axis when grid_spacing is null
+
+    # Optional overlay sources (skipped cleanly if null/missing on disk)
+    traj_xyz: null                      # Auto default: Step 1 output (01_LAMMPS_TO_XYZ/traj.xyz)
+    qbc_xyz: null                       # Auto default: Step 2 output (02_MACE_CALCULATOR/traj-std.xyz)
+    soap_xyz: null                      # Auto default: Step 3 output (03_SOAP/selected_with_soap_final.extxyz)
+    cp2k_extxyz: null                   # Auto default: Step 5 output (05_XYZ_TO_ASE/all_data_active_learning.extxyz)
+    prev_colvar_file: null              # Optional COLVAR for legacy dataset points without cv_* header metadata
+    mae_errors_file: null               # Auto default: MAE_EVAL/**/per_frame_errors.dat
+
+    # Optional disjoint stratified CV test extraction (ready for mae_eval)
+    stratified_test:
+      enabled: false
+      n_frames: 50
+      seed: 42
+      out_filename: "cv_stratified_test.xyz"
+      write_pdb: false                  # Set true to also write .pdb via ASE (exact triclinic cells)

@@ -172,6 +172,30 @@ DEFAULT_PROJECT_CONFIG: dict[str, str] = {
     "notes": "",
 }
 
+DEFAULT_COLVAR_VIZ_CONFIG: dict[str, Any] = {
+    "dirname": "COLVAR_VIZ",
+    "colvar_file": "COLVAR",
+    "colvar_stride": 1,
+    "cv_columns": ["deep.node-0", "deep.node-1"],
+    "plot_pairs": None,
+    "cv_bounds": None,
+    "grid_spacing": None,
+    "n_bins": 40,
+    "traj_xyz": None,
+    "qbc_xyz": None,
+    "soap_xyz": None,
+    "cp2k_extxyz": None,
+    "prev_colvar_file": None,
+    "mae_errors_file": None,
+    "stratified_test": {
+        "enabled": False,
+        "n_frames": 50,
+        "seed": 42,
+        "out_filename": "cv_stratified_test.xyz",
+        "write_pdb": False,
+    },
+}
+
 DEFAULT_MAE_EVAL_CONFIG: dict[str, Any] = {
     "dirname": "MAE_EVAL",
     "test_set": {
@@ -398,6 +422,40 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
             else:
                 merged_mae[key] = copy.deepcopy(val)
         blocks["mae_eval"] = merged_mae
+
+    # Merge Spec 10 transversal.colvar_viz defaults (also mirrored into blocks.colvar_viz)
+    raw_transversal = cfg.get("transversal")
+    if raw_transversal is None:
+        transversal: dict[str, Any] = {}
+    elif isinstance(raw_transversal, dict):
+        transversal = copy.deepcopy(raw_transversal)
+    else:
+        raise ConfigError("'transversal' section must be a mapping.")
+
+    raw_cv_viz = transversal.get("colvar_viz")
+    if raw_cv_viz is None and isinstance(blocks.get("colvar_viz"), dict):
+        raw_cv_viz = blocks.get("colvar_viz")
+    if raw_cv_viz is None:
+        merged_cv_viz = copy.deepcopy(DEFAULT_COLVAR_VIZ_CONFIG)
+    else:
+        if not isinstance(raw_cv_viz, dict):
+            raise ConfigError("transversal.colvar_viz must be a mapping.")
+        merged_cv_viz = copy.deepcopy(DEFAULT_COLVAR_VIZ_CONFIG)
+        for key, val in raw_cv_viz.items():
+            if key == "stratified_test":
+                if val is None:
+                    continue
+                if not isinstance(val, dict):
+                    raise ConfigError("transversal.colvar_viz.stratified_test must be a mapping.")
+                merged_st = copy.deepcopy(merged_cv_viz["stratified_test"])
+                merged_st.update(copy.deepcopy(val))
+                merged_cv_viz["stratified_test"] = merged_st
+            else:
+                merged_cv_viz[key] = copy.deepcopy(val)
+
+    transversal["colvar_viz"] = merged_cv_viz
+    cfg["transversal"] = transversal
+    blocks["colvar_viz"] = copy.deepcopy(merged_cv_viz)
 
     cfg["blocks"] = blocks
     return cfg
@@ -732,6 +790,118 @@ def validate_config(cfg: dict[str, Any]) -> None:
         extra_args = sym_cfg.get("extra_args", [])
         if not isinstance(extra_args, list) or any(not isinstance(a, str) for a in extra_args):
             raise ConfigError("blocks.model_export.symmetrix.extra_args must be a list of strings.")
+
+    cv_viz_cfg = blocks.get("colvar_viz")
+    if cv_viz_cfg:
+        cf = cv_viz_cfg.get("colvar_file", "COLVAR")
+        if not isinstance(cf, str) or not cf.strip():
+            raise ConfigError("transversal.colvar_viz.colvar_file must be a non-empty string.")
+        c_stride = cv_viz_cfg.get("colvar_stride", 1)
+        if isinstance(c_stride, bool) or not isinstance(c_stride, int) or c_stride < 1:
+            raise ConfigError(
+                f"transversal.colvar_viz.colvar_stride={c_stride!r} must be an integer >= 1."
+            )
+        cv_cols = cv_viz_cfg.get("cv_columns")
+        if not isinstance(cv_cols, list) or not cv_cols:
+            raise ConfigError(
+                "transversal.colvar_viz.cv_columns must be a non-empty list of column names or 1-based indices."
+            )
+        for idx, col in enumerate(cv_cols):
+            if isinstance(col, str):
+                if not col.strip():
+                    raise ConfigError(
+                        f"transversal.colvar_viz.cv_columns[{idx}] cannot be empty."
+                    )
+            elif isinstance(col, int) and not isinstance(col, bool):
+                if col < 1:
+                    raise ConfigError(
+                        f"transversal.colvar_viz.cv_columns[{idx}]={col!r} 1-based index must be >= 1."
+                    )
+            else:
+                raise ConfigError(
+                    f"transversal.colvar_viz.cv_columns[{idx}]={col!r} must be a string name or 1-based integer."
+                )
+
+        n_cv = len(cv_cols)
+        n_bins = cv_viz_cfg.get("n_bins", 40)
+        if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+            raise ConfigError(
+                f"transversal.colvar_viz.n_bins={n_bins!r} must be an integer >= 1."
+            )
+
+        g_spacing = cv_viz_cfg.get("grid_spacing")
+        if g_spacing is not None:
+            if not isinstance(g_spacing, list) or len(g_spacing) != n_cv or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0.0
+                for v in g_spacing
+            ):
+                raise ConfigError(
+                    f"transversal.colvar_viz.grid_spacing={g_spacing!r} must be null or a list of {n_cv} positive numbers."
+                )
+
+        cv_bounds = cv_viz_cfg.get("cv_bounds")
+        if cv_bounds is not None:
+            if not isinstance(cv_bounds, list) or len(cv_bounds) != n_cv:
+                raise ConfigError(
+                    f"transversal.colvar_viz.cv_bounds must be null or a list of {n_cv} [min, max] pairs."
+                )
+            for idx, pair in enumerate(cv_bounds):
+                if (
+                    not isinstance(pair, list)
+                    or len(pair) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pair)
+                    or float(pair[0]) >= float(pair[1])
+                ):
+                    raise ConfigError(
+                        f"transversal.colvar_viz.cv_bounds[{idx}]={pair!r} must be [min, max] with min < max."
+                    )
+
+        p_pairs = cv_viz_cfg.get("plot_pairs")
+        if p_pairs is not None:
+            if not isinstance(p_pairs, list) or not p_pairs:
+                raise ConfigError("transversal.colvar_viz.plot_pairs must be null or a non-empty list.")
+            for idx, pair in enumerate(p_pairs):
+                if not isinstance(pair, list):
+                    raise ConfigError(
+                        f"transversal.colvar_viz.plot_pairs[{idx}]={pair!r} must be a list of indices."
+                    )
+                if n_cv == 1:
+                    if pair != [0]:
+                        raise ConfigError(
+                            f"transversal.colvar_viz.plot_pairs[{idx}]={pair!r} invalid for 1D CV (expected [0])."
+                        )
+                else:
+                    if (
+                        len(pair) != 2
+                        or any(isinstance(v, bool) or not isinstance(v, int) for v in pair)
+                        or not (0 <= pair[0] < n_cv and 0 <= pair[1] < n_cv)
+                        or pair[0] == pair[1]
+                    ):
+                        raise ConfigError(
+                            f"transversal.colvar_viz.plot_pairs[{idx}]={pair!r} must be [i, j] with distinct indices in 0..{n_cv - 1}."
+                        )
+
+        st_cfg = cv_viz_cfg.get("stratified_test", {})
+        if not isinstance(st_cfg, dict):
+            raise ConfigError("transversal.colvar_viz.stratified_test must be a mapping.")
+        for bkey in ("enabled", "write_pdb"):
+            if bkey in st_cfg and not isinstance(st_cfg[bkey], bool):
+                raise ConfigError(f"transversal.colvar_viz.stratified_test.{bkey} must be a boolean.")
+        st_n = st_cfg.get("n_frames", 50)
+        if isinstance(st_n, bool) or not isinstance(st_n, int) or st_n < 1:
+            raise ConfigError(
+                f"transversal.colvar_viz.stratified_test.n_frames={st_n!r} must be an integer >= 1."
+            )
+        st_seed = st_cfg.get("seed", 42)
+        if isinstance(st_seed, bool) or not isinstance(st_seed, int):
+            raise ConfigError(
+                f"transversal.colvar_viz.stratified_test.seed={st_seed!r} must be an integer."
+            )
+        st_out = st_cfg.get("out_filename", "cv_stratified_test.xyz")
+        if not isinstance(st_out, str) or not st_out.strip():
+            raise ConfigError(
+                "transversal.colvar_viz.stratified_test.out_filename must be a non-empty string."
+            )
 
 
 def resolve_env_activate(

@@ -45,6 +45,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "format_clean_report": ("leyla.core.cleaner", "format_clean_report"),
     "is_hard_protected": ("leyla.core.cleaner", "is_hard_protected"),
     "validate_clean_options": ("leyla.core.cleaner", "validate_clean_options"),
+    "annotate_cv_headers": ("leyla.core.colvar", "annotate_cv_headers"),
+    "build_frame_to_row_lookup": ("leyla.core.colvar", "build_frame_to_row_lookup"),
+    "build_nd_grid": ("leyla.core.colvar", "build_nd_grid"),
+    "extract_cv_matrix": ("leyla.core.colvar", "extract_cv_matrix"),
+    "extract_header_cv_vector": ("leyla.core.colvar", "extract_header_cv_vector"),
+    "map_frames_to_colvar": ("leyla.core.colvar", "map_frames_to_colvar"),
+    "parse_colvar_file": ("leyla.core.colvar", "parse_colvar_file"),
+    "read_xyz_frame_headers": ("leyla.core.colvar", "read_xyz_frame_headers"),
+    "resolve_cv_columns": ("leyla.core.colvar", "resolve_cv_columns"),
+    "sample_stratified_frames": ("leyla.core.colvar", "sample_stratified_frames"),
 }
 
 __all__ = sorted(_EXPORTS)

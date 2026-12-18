@@ -310,6 +310,27 @@ def inspect_block_on_disk(
             },
         }
 
+    if block_name == "colvar_viz":
+        results_path = work_dir / "colvar_viz_results.json"
+        if not results_path.is_file():
+            return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        try:
+            payload = json.loads(results_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
+        strat = payload.get("stratified_test", {})
+        counts = payload.get("counts", {})
+        return {
+            "status": "DONE",
+            "work_dir": rel_work_dir,
+            "metrics": {
+                "n_plots": int(payload.get("n_plots", len(payload.get("plot_files", [])))),
+                "n_colvar_rows": int(counts.get("colvar_sampled_rows", 0)),
+                "cv_labels": list(payload.get("cv_labels", [])),
+                "stratified_test_count": int(strat.get("n_selected", 0)) if strat.get("enabled") else 0,
+            },
+        }
+
     return {"status": "NOT_RUN", "work_dir": rel_work_dir, "metrics": {}}
 
 
@@ -403,7 +424,7 @@ def record_block_execution(
 def _tracked_block_order(cfg: dict[str, Any]) -> list[str]:
     registry = get_default_registry()
     order = list(MAIN_PIPELINE_ORDER)
-    for extra in ("mae_eval",):
+    for extra in ("mae_eval", "colvar_viz"):
         if registry.has(extra) and extra not in order:
             order.append(extra)
     return order
@@ -641,6 +662,16 @@ def _format_block_metrics(block_name: str, metrics: dict[str, Any]) -> str:
     if block_name == "mae_eval":
         cnt = metrics.get("n_models", 0)
         return f"models={cnt}" if cnt else "-"
+    if block_name == "colvar_viz":
+        n_plots = metrics.get("n_plots", 0)
+        n_rows = metrics.get("n_colvar_rows", 0)
+        n_st = metrics.get("stratified_test_count", 0)
+        if not n_plots and not n_rows:
+            return "-"
+        txt = f"plots={n_plots}, rows={n_rows}"
+        if n_st:
+            txt += f", test={n_st}"
+        return txt
     return "-"
 
 
