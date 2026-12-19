@@ -1,8 +1,7 @@
 # Internal documentation (Italian) & local planning specs
 ARCHITECTURE.md
 leyla/blocks/*/README.md
-docs/specs/
-docs/ROADMAP_V2.md
+docs/
 
 # Legacy V1 archive
 archive/
