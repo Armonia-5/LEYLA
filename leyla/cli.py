@@ -16,7 +16,7 @@ from leyla.core.monitor import collect_monitor_snapshot, format_monitor_report
 from leyla.core.orchestrator import PipelineOrchestrator
 from leyla.core.registry import ContractValidationError, get_default_registry
 from leyla.core.state import collect_status_report, format_status_report
-from leyla.core.utils import find_file, log, print_banner
+from leyla.core.utils import find_file, log, print_banner, to_posix_path
 
 
 def _add_selector_arguments(parser: argparse.ArgumentParser) -> None:
@@ -121,8 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     monitor_parser.add_argument(
         "--config",
         type=str,
-        default="leyla_config.yaml",
-        help="Path to YAML configuration file",
+        default=None,
+        help="Path to YAML configuration file (auto-discovers project root up to 3 parent levels when omitted)",
     )
     monitor_parser.add_argument(
         "--root",
@@ -358,10 +358,30 @@ def handle_check(args: argparse.Namespace) -> int:
     return report.exit_code(strict=args.strict)
 
 
+def discover_project_root(start_dir: Path, max_levels: int = 3) -> Path | None:
+    """Walk up to `max_levels` parent directories to find a LEYLA project root."""
+    if (start_dir / "leyla_state.json").is_file():
+        return None
+    for ancestor in list(start_dir.parents)[:max_levels]:
+        if (ancestor / "leyla_state.json").is_file() and (ancestor / "leyla_config.yaml").is_file():
+            return ancestor
+    return None
+
+
 def handle_monitor(args: argparse.Namespace) -> int:
     root_dir = Path(args.root).resolve()
     src_dir = Path(__file__).resolve().parents[1]
-    config_path = find_file(args.config, root_dir, src_dir)
+    if args.config is None:
+        discovered = discover_project_root(root_dir, max_levels=3)
+        if discovered is not None:
+            root_dir = discovered
+            config_path = discovered / "leyla_config.yaml"
+            info_msg = f"[INFO] Detected LEYLA project root at {to_posix_path(discovered)}"
+            print(info_msg, file=sys.stderr if args.json else sys.stdout)
+        else:
+            config_path = find_file("leyla_config.yaml", root_dir, src_dir)
+    else:
+        config_path = find_file(args.config, root_dir, src_dir)
 
     if not config_path.exists():
         log(f"Configuration file '{config_path}' not found!", "ERROR")

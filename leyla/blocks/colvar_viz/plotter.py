@@ -207,6 +207,56 @@ def _gaussian_kde_1d(values: np.ndarray, grid_x: np.ndarray) -> np.ndarray:
     return dens
 
 
+def resolve_viz_bins(
+    n_bins: int,
+    viz_bins: int | None = None,
+    grid_spacing: Sequence[float] | None = None,
+) -> int:
+    """Resolve visual background histogram resolution decoupled from coverage `n_bins`."""
+    if viz_bins is not None:
+        return int(viz_bins)
+    if grid_spacing is None:
+        return max(int(n_bins) * 2, 80)
+    return max(int(n_bins), 40)
+
+
+def compute_padded_bounds(
+    values: np.ndarray,
+    explicit_bounds: Sequence[Sequence[float]] | None = None,
+    pad_frac: float = 0.04,
+) -> list[tuple[float, float]]:
+    """Compute axis bounds, applying padding when `explicit_bounds` is None."""
+    arr = np.atleast_2d(np.asarray(values, dtype=np.float64))
+    n_dims = arr.shape[1]
+    if explicit_bounds is not None:
+        return [(float(lo), float(hi)) for lo, hi in explicit_bounds]
+
+    padded: list[tuple[float, float]] = []
+    for d in range(n_dims):
+        lo = float(np.min(arr[:, d]))
+        hi = float(np.max(arr[:, d]))
+        span = hi - lo
+        if span <= 0.0:
+            padded.append((lo - 0.5, hi + 0.5))
+        else:
+            pad = pad_frac * span
+            padded.append((lo - pad, hi + pad))
+    return padded
+
+
+def _smooth_2d_gaussian(arr: np.ndarray, passes: int = 2) -> np.ndarray:
+    """Lightweight pure-NumPy 2D separable Gaussian smoothing ([0.25, 0.5, 0.25])."""
+    out = np.asarray(arr, dtype=np.float64).copy()
+    if out.ndim != 2 or out.shape[0] < 3 or out.shape[1] < 3:
+        return out
+    for _ in range(max(0, passes)):
+        px = np.pad(out, ((0, 0), (1, 1)), mode="edge")
+        out = 0.25 * px[:, :-2] + 0.5 * px[:, 1:-1] + 0.25 * px[:, 2:]
+        py = np.pad(out, ((1, 1), (0, 0)), mode="edge")
+        out = 0.25 * py[:-2, :] + 0.5 * py[1:-1, :] + 0.25 * py[2:, :]
+    return out
+
+
 def _plot_filename(base: str, pair: tuple[int, ...], multi_pair: bool) -> str:
     if not multi_pair:
         return f"{base}.png"
@@ -215,13 +265,16 @@ def _plot_filename(base: str, pair: tuple[int, ...], multi_pair: bool) -> str:
 
 
 def _render_background_layer(
+    plt: Any,
+    fig: Any,
     ax: Any,
     bg_cv: np.ndarray,
     pair: tuple[int, ...],
-    n_bins: int,
+    viz_bins: int,
     bounds: list[tuple[float, float]] | None,
     *,
-    cmap: str = "Greys",
+    colorful: bool = False,
+    cmap_name: str = "Greys",
 ) -> None:
     if len(pair) == 1:
         i = pair[0]
@@ -229,12 +282,23 @@ def _render_background_layer(
         rng = bounds[i] if bounds else (float(np.min(x)), float(np.max(x)))
         if rng[0] == rng[1]:
             rng = (rng[0] - 0.5, rng[1] + 0.5)
-        ax.hist(x, bins=n_bins, range=rng, density=True, color="#cfd8dc", alpha=0.75, label="MD background")
-        gx = np.linspace(rng[0], rng[1], 200)
+        bar_color = "#2b8cbe" if colorful else "#cfd8dc"
+        ax.hist(
+            x,
+            bins=viz_bins,
+            range=rng,
+            density=True,
+            color=bar_color,
+            alpha=0.72,
+            label="MD background",
+        )
+        gx = np.linspace(rng[0], rng[1], 240)
         kde = _gaussian_kde_1d(x, gx)
-        ax.plot(gx, kde, color="#37474f", linewidth=1.6, label="KDE")
+        ax.plot(gx, kde, color="#084081" if colorful else "#37474f", linewidth=1.6, label="KDE")
         ax.set_xlim(rng[0], rng[1])
         return
+
+    from matplotlib.colors import LogNorm
 
     i, j = pair
     x = bg_cv[:, i]
@@ -246,16 +310,55 @@ def _render_background_layer(
     if ry[0] == ry[1]:
         ry = (ry[0] - 0.5, ry[1] + 0.5)
 
-    counts, xedges, yedges = np.histogram2d(x, y, bins=n_bins, range=[list(rx), list(ry)])
-    img = np.log1p(counts.T)
-    ax.imshow(
-        img,
-        origin="lower",
-        aspect="auto",
-        extent=[float(xedges[0]), float(xedges[-1]), float(yedges[0]), float(yedges[-1])],
-        cmap=cmap,
-        alpha=0.85,
+    counts, xedges, yedges = np.histogram2d(
+        x, y, bins=viz_bins, range=[list(rx), list(ry)]
     )
+    h_t = counts.T
+    masked = np.ma.masked_where(h_t <= 0.0, h_t)
+    extent = [float(xedges[0]), float(xedges[-1]), float(yedges[0]), float(yedges[-1])]
+    cmap_obj = plt.get_cmap(cmap_name).copy()
+    cmap_obj.set_bad("white")
+
+    if colorful:
+        vmax = float(np.max(h_t)) if h_t.size else 1.0
+        norm_vmax = vmax if vmax > 1.0 else 10.0
+        im = ax.imshow(
+            masked,
+            origin="lower",
+            aspect="auto",
+            extent=extent,
+            cmap=cmap_obj,
+            norm=LogNorm(vmin=1.0, vmax=norm_vmax),
+            interpolation="nearest",
+        )
+        cbar = fig.colorbar(im, ax=ax)
+        cbar.set_label("Frame count (log scale)")
+        if vmax >= 2.0:
+            smooth_log = _smooth_2d_gaussian(np.log10(h_t + 1.0), passes=2)
+            s_max = float(np.max(smooth_log))
+            if s_max > 0.0:
+                x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+                y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+                levels = np.linspace(0.15 * s_max, 0.90 * s_max, 6)
+                ax.contour(
+                    x_centers,
+                    y_centers,
+                    smooth_log,
+                    levels=levels,
+                    colors="white",
+                    linewidths=0.6,
+                    alpha=0.55,
+                )
+    else:
+        ax.imshow(
+            np.ma.masked_where(h_t <= 0.0, np.log1p(h_t)),
+            origin="lower",
+            aspect="auto",
+            extent=extent,
+            cmap=cmap_obj,
+            alpha=0.55,
+            interpolation="nearest",
+        )
     ax.set_xlim(rx[0], rx[1])
     ax.set_ylim(ry[0], ry[1])
 
@@ -266,15 +369,26 @@ def _render_figure_pair(
     bg_cv: np.ndarray,
     cv_labels: list[str],
     pair: tuple[int, ...],
-    n_bins: int,
+    viz_bins: int,
     bounds: list[tuple[float, float]] | None,
     title: str,
     out_path: Path,
+    colorful_bg: bool = False,
     scalar_overlay: tuple[np.ndarray, np.ndarray, str, str] | None = None,
     categorical_overlays: Sequence[tuple[np.ndarray, str, str, str, float]] = (),
 ) -> None:
-    fig, ax = plt.subplots(figsize=(7.0, 5.5), dpi=150)
-    _render_background_layer(ax, bg_cv, pair, n_bins, bounds)
+    fig, ax = plt.subplots(figsize=(7.2, 5.6), dpi=180)
+    _render_background_layer(
+        plt,
+        fig,
+        ax,
+        bg_cv,
+        pair,
+        viz_bins,
+        bounds,
+        colorful=colorful_bg,
+        cmap_name="viridis" if colorful_bg else "Greys",
+    )
 
     if len(pair) == 1:
         dim = pair[0]
@@ -328,6 +442,8 @@ def _render_figure_pair(
 def write_replot_script(work_dir: Path, metadata: dict[str, Any]) -> Path:
     """Write standalone `replot_colvar.py` in COLVAR_VIZ with zero LEYLA imports."""
     meta_json = json.dumps(metadata, indent=2)
+    eff_viz_bins = int(metadata.get("viz_bins", resolve_viz_bins(int(metadata.get("n_bins", 40)))))
+    plot_bounds_json = json.dumps(metadata.get("plot_bounds"))
     script = f'''#!/usr/bin/env python3
 """Standalone COLVAR re-plotting script generated by LEYLA V2 (no LEYLA dependency)."""
 
@@ -339,16 +455,21 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
+from matplotlib.colors import LogNorm
 import matplotlib.pyplot as plt
 import numpy as np
 
 # User-editable plot styling defaults
 DPI = 180
 FIGSIZE = (7.2, 5.6)
-BG_CMAP = "Greys"
+BG_CMAP = "viridis"
+OVERLAY_BG_CMAP = "Greys"
 SCATTER_CMAP = "viridis"
 FONT_SIZE = 11
+PAD_FRAC = 0.04
 N_BINS = {int(metadata.get("n_bins", 40))}
+VIZ_BINS = {eff_viz_bins}
+PLOT_BOUNDS = {plot_bounds_json}
 CV_LABELS = {json.dumps(metadata.get("cv_labels", []))}
 PLOT_PAIRS = {json.dumps(metadata.get("plot_pairs", [[0, 1]]))}
 METADATA = {meta_json}
@@ -369,29 +490,110 @@ def _pair_suffix(pair: list[int], multi: bool) -> str:
     return "_" + "_".join(f"cv{{i}}" for i in pair)
 
 
-def _plot_bg(ax, bg_cv: np.ndarray, pair: list[int], n_bins: int, bg_cmap: str) -> None:
+def _smooth_2d_gaussian(arr: np.ndarray, passes: int = 2) -> np.ndarray:
+    out = np.asarray(arr, dtype=np.float64).copy()
+    if out.ndim != 2 or out.shape[0] < 3 or out.shape[1] < 3:
+        return out
+    for _ in range(max(0, passes)):
+        px = np.pad(out, ((0, 0), (1, 1)), mode="edge")
+        out = 0.25 * px[:, :-2] + 0.5 * px[:, 1:-1] + 0.25 * px[:, 2:]
+        py = np.pad(out, ((1, 1), (0, 0)), mode="edge")
+        out = 0.25 * py[:-2, :] + 0.5 * py[1:-1, :] + 0.25 * py[2:, :]
+    return out
+
+
+def _compute_bounds(bg_cv: np.ndarray, explicit_bounds=None, pad_frac: float = PAD_FRAC):
+    if explicit_bounds is not None:
+        return [(float(lo), float(hi)) for lo, hi in explicit_bounds]
+    bounds = []
+    for d in range(bg_cv.shape[1]):
+        lo = float(np.min(bg_cv[:, d]))
+        hi = float(np.max(bg_cv[:, d]))
+        span = hi - lo
+        if span <= 0.0:
+            bounds.append((lo - 0.5, hi + 0.5))
+        else:
+            pad = pad_frac * span
+            bounds.append((lo - pad, hi + pad))
+    return bounds
+
+
+def _plot_bg(
+    fig,
+    ax,
+    bg_cv: np.ndarray,
+    pair: list[int],
+    viz_bins: int,
+    bounds,
+    cmap_name: str,
+    colorful: bool = False,
+) -> None:
     if len(pair) == 1:
         i = pair[0]
-        ax.hist(bg_cv[:, i], bins=n_bins, density=True, color="#cfd8dc", alpha=0.8, label="MD background")
+        rng = bounds[i]
+        ax.hist(
+            bg_cv[:, i],
+            bins=viz_bins,
+            range=rng,
+            density=True,
+            color="#2b8cbe" if colorful else "#cfd8dc",
+            alpha=0.75,
+            label="MD background",
+        )
+        ax.set_xlim(rng[0], rng[1])
         ax.set_xlabel(CV_LABELS[i])
         ax.set_ylabel("Density")
         return
     i, j = pair
-    rx = (float(np.min(bg_cv[:, i])), float(np.max(bg_cv[:, i])))
-    ry = (float(np.min(bg_cv[:, j])), float(np.max(bg_cv[:, j])))
-    if rx[0] == rx[1]:
-        rx = (rx[0] - 0.5, rx[1] + 0.5)
-    if ry[0] == ry[1]:
-        ry = (ry[0] - 0.5, ry[1] + 0.5)
-    counts, xedges, yedges = np.histogram2d(bg_cv[:, i], bg_cv[:, j], bins=n_bins, range=[list(rx), list(ry)])
-    ax.imshow(
-        np.log1p(counts.T),
-        origin="lower",
-        aspect="auto",
-        extent=[float(xedges[0]), float(xedges[-1]), float(yedges[0]), float(yedges[-1])],
-        cmap=bg_cmap,
-        alpha=0.85,
+    rx, ry = bounds[i], bounds[j]
+    counts, xedges, yedges = np.histogram2d(
+        bg_cv[:, i], bg_cv[:, j], bins=viz_bins, range=[list(rx), list(ry)]
     )
+    h_t = counts.T
+    extent = [float(xedges[0]), float(xedges[-1]), float(yedges[0]), float(yedges[-1])]
+    cmap_obj = plt.get_cmap(cmap_name).copy()
+    cmap_obj.set_bad("white")
+    if colorful:
+        vmax = float(np.max(h_t)) if h_t.size else 1.0
+        norm_vmax = vmax if vmax > 1.0 else 10.0
+        im = ax.imshow(
+            np.ma.masked_where(h_t <= 0.0, h_t),
+            origin="lower",
+            aspect="auto",
+            extent=extent,
+            cmap=cmap_obj,
+            norm=LogNorm(vmin=1.0, vmax=norm_vmax),
+            interpolation="nearest",
+        )
+        fig.colorbar(im, ax=ax).set_label("Frame count (log scale)")
+        if vmax >= 2.0:
+            smooth_log = _smooth_2d_gaussian(np.log10(h_t + 1.0), passes=2)
+            s_max = float(np.max(smooth_log))
+            if s_max > 0.0:
+                x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+                y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+                levels = np.linspace(0.15 * s_max, 0.90 * s_max, 6)
+                ax.contour(
+                    x_centers,
+                    y_centers,
+                    smooth_log,
+                    levels=levels,
+                    colors="white",
+                    linewidths=0.6,
+                    alpha=0.55,
+                )
+    else:
+        ax.imshow(
+            np.ma.masked_where(h_t <= 0.0, np.log1p(h_t)),
+            origin="lower",
+            aspect="auto",
+            extent=extent,
+            cmap=cmap_obj,
+            alpha=0.55,
+            interpolation="nearest",
+        )
+    ax.set_xlim(rx[0], rx[1])
+    ax.set_ylim(ry[0], ry[1])
     ax.set_xlabel(CV_LABELS[i])
     ax.set_ylabel(CV_LABELS[j])
 
@@ -402,12 +604,15 @@ def main() -> None:
     parser.add_argument("--out-dir", default=".", help="Output directory for PNG plots")
     parser.add_argument("--dpi", type=int, default=DPI, help="Output DPI")
     parser.add_argument("--cmap", default=SCATTER_CMAP, help="Colormap for continuous overlays")
-    parser.add_argument("--bg-cmap", default=BG_CMAP, help="Colormap for 2D density background")
+    parser.add_argument("--bg-cmap", default=BG_CMAP, help="Colormap for 01_cv_background density")
+    parser.add_argument("--overlay-bg-cmap", default=OVERLAY_BG_CMAP, help="Colormap for 02..05 background layer")
     parser.add_argument("--fontsize", type=int, default=FONT_SIZE, help="Base Matplotlib font size")
-    parser.add_argument("--bins", type=int, default=N_BINS, help="Histogram bins per axis")
+    parser.add_argument("--bins", type=int, default=N_BINS, help="Legacy coverage histogram bins per axis")
+    parser.add_argument("--viz-bins", type=int, default=None, help="Visual histogram resolution (default: VIZ_BINS)")
     args = parser.parse_args()
 
     plt.rcParams.update({{"font.size": args.fontsize}})
+    viz_bins = args.viz_bins if args.viz_bins is not None else VIZ_BINS
     data_dir = Path(args.data_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -417,6 +622,7 @@ def main() -> None:
         raise FileNotFoundError(f"Missing background table: {{data_dir / '01_cv_background.dat'}}")
     n_dims = len(CV_LABELS)
     bg_cv = bg_arr[:, 1 : 1 + n_dims]
+    bounds = _compute_bounds(bg_cv, explicit_bounds=PLOT_BOUNDS, pad_frac=PAD_FRAC)
     multi = len(PLOT_PAIRS) > 1
 
     qbc_arr = _load_dat(data_dir / "02_cv_qbc_uncertainty.dat")
@@ -430,15 +636,16 @@ def main() -> None:
     for pair in PLOT_PAIRS:
         sfx = _pair_suffix(pair, multi)
         fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
-        _plot_bg(ax, bg_cv, pair, args.bins, args.bg_cmap)
-        ax.set_title("MD CV Background Distribution")
+        _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.bg_cmap, colorful=True)
+        ax.set_title(f"MD Trajectory CV Distribution (N = {{len(bg_cv):,}})")
+        ax.grid(True, linestyle=":", alpha=0.4)
         fig.tight_layout()
         fig.savefig(out_dir / f"01_cv_background{{sfx}}.png")
         plt.close(fig)
 
         if qbc_arr is not None:
             fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
-            _plot_bg(ax, bg_cv, pair, args.bins, args.bg_cmap)
+            _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             vals = qbc_arr[:, 1 + n_dims]
             if len(pair) == 2:
                 sc = ax.scatter(qbc_arr[:, 1 + pair[0]], qbc_arr[:, 1 + pair[1]], c=vals, cmap=args.cmap, s=26)
@@ -447,13 +654,14 @@ def main() -> None:
                 sc = ax.scatter(qbc_arr[:, 1 + pair[0]], np.full(len(vals), 0.02), c=vals, cmap=args.cmap, s=26)
                 fig.colorbar(sc, ax=ax).set_label("Uncertainty sigma")
             ax.set_title("QBC Uncertainty over CV Space")
+            ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
             fig.savefig(out_dir / f"02_cv_qbc_uncertainty{{sfx}}.png")
             plt.close(fig)
 
         if any(x is not None for x in (soap_arr, cp2k_arr, skip_arr)):
             fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
-            _plot_bg(ax, bg_cv, pair, args.bins, args.bg_cmap)
+            _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             for arr, lbl, col, mrk in (
                 (soap_arr, "SOAP selected", "#1f77b4", "o"),
                 (cp2k_arr, "CP2K converged", "#2ca02c", "^"),
@@ -463,25 +671,27 @@ def main() -> None:
                     ax.scatter(arr[:, 1 + pair[0]], arr[:, 1 + pair[1]], c=col, marker=mrk, s=28, label=lbl)
             ax.legend(frameon=True, loc="best")
             ax.set_title("Active-Learning Selection Pipeline")
+            ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
             fig.savefig(out_dir / f"03_cv_selection_pipeline{{sfx}}.png")
             plt.close(fig)
 
         if mae_arr is not None:
             fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
-            _plot_bg(ax, bg_cv, pair, args.bins, args.bg_cmap)
+            _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             vals = mae_arr[:, 1 + n_dims]
             if len(pair) == 2:
                 sc = ax.scatter(mae_arr[:, 1 + pair[0]], mae_arr[:, 1 + pair[1]], c=vals, cmap=args.cmap, s=30)
                 fig.colorbar(sc, ax=ax).set_label("Force MAE [meV/A]")
             ax.set_title("DFT Force MAE over CV Space")
+            ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
             fig.savefig(out_dir / f"04_cv_mae_errors{{sfx}}.png")
             plt.close(fig)
 
         if any(x is not None for x in (old_arr, new_arr)):
             fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
-            _plot_bg(ax, bg_cv, pair, args.bins, args.bg_cmap)
+            _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             for arr, lbl, col, mrk in (
                 (old_arr, "Previous dataset", "#7f7f7f", "s"),
                 (new_arr, "New dataset", "#ff7f0e", "o"),
@@ -490,6 +700,7 @@ def main() -> None:
                     ax.scatter(arr[:, 1 + pair[0]], arr[:, 1 + pair[1]], c=col, marker=mrk, s=28, label=lbl)
             ax.legend(frameon=True, loc="best")
             ax.set_title("Dataset Coverage: Old vs New")
+            ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
             fig.savefig(out_dir / f"05_cv_dataset_overall{{sfx}}.png")
             plt.close(fig)
@@ -511,6 +722,9 @@ def generate_colvar_outputs(
     grid_info: dict[str, Any],
     plot_pairs: list[tuple[int, ...]],
     n_bins: int,
+    viz_bins: int | None = None,
+    explicit_cv_bounds: Sequence[Sequence[float]] | None = None,
+    grid_spacing: Sequence[float] | None = None,
     qbc_layer: dict[str, Any] | None = None,
     soap_layer: dict[str, Any] | None = None,
     cp2k_layer: dict[str, Any] | None = None,
@@ -537,7 +751,11 @@ def generate_colvar_outputs(
 
     in_mask = grid_info["in_bounds_mask"]
     bg_plot = bg_cv[in_mask] if np.any(in_mask) else bg_cv
-    bounds = grid_info.get("bounds")
+    eff_viz_bins = resolve_viz_bins(n_bins=n_bins, viz_bins=viz_bins, grid_spacing=grid_spacing)
+    if explicit_cv_bounds is not None:
+        bounds = compute_padded_bounds(bg_plot, explicit_bounds=explicit_cv_bounds)
+    else:
+        bounds = compute_padded_bounds(bg_plot, explicit_bounds=None, pad_frac=0.04)
 
     plot_files: list[str] = []
     plt = _maybe_import_pyplot()
@@ -549,17 +767,18 @@ def generate_colvar_outputs(
     else:
         multi = len(plot_pairs) > 1
         for pair in plot_pairs:
-            # 1) Background MD density
+            # 1) Background MD density (publication colormap + LogNorm + colorbar + contours)
             p1 = Path(work_dir) / _plot_filename("01_cv_background", pair, multi)
             _render_figure_pair(
                 plt,
                 bg_cv=bg_plot,
                 cv_labels=cv_labels,
                 pair=pair,
-                n_bins=n_bins,
+                viz_bins=eff_viz_bins,
                 bounds=bounds,
-                title="MD Trajectory CV Distribution",
+                title=f"MD Trajectory CV Distribution (N = {len(bg_plot):,})",
                 out_path=p1,
+                colorful_bg=True,
             )
             plot_files.append(to_posix_path(p1))
 
@@ -571,7 +790,7 @@ def generate_colvar_outputs(
                     bg_cv=bg_plot,
                     cv_labels=cv_labels,
                     pair=pair,
-                    n_bins=n_bins,
+                    viz_bins=eff_viz_bins,
                     bounds=bounds,
                     title="QBC Committee Uncertainty over CV Space",
                     out_path=p2,
@@ -599,7 +818,7 @@ def generate_colvar_outputs(
                     bg_cv=bg_plot,
                     cv_labels=cv_labels,
                     pair=pair,
-                    n_bins=n_bins,
+                    viz_bins=eff_viz_bins,
                     bounds=bounds,
                     title="Active-Learning Selection Pipeline",
                     out_path=p3,
@@ -615,7 +834,7 @@ def generate_colvar_outputs(
                     bg_cv=bg_plot,
                     cv_labels=cv_labels,
                     pair=pair,
-                    n_bins=n_bins,
+                    viz_bins=eff_viz_bins,
                     bounds=bounds,
                     title="DFT Force MAE over CV Space",
                     out_path=p4,
@@ -641,7 +860,7 @@ def generate_colvar_outputs(
                     bg_cv=bg_plot,
                     cv_labels=cv_labels,
                     pair=pair,
-                    n_bins=n_bins,
+                    viz_bins=eff_viz_bins,
                     bounds=bounds,
                     title="Dataset Coverage: Previous vs New",
                     out_path=p5,
@@ -655,6 +874,8 @@ def generate_colvar_outputs(
             "cv_labels": cv_labels,
             "plot_pairs": [list(p) for p in plot_pairs],
             "n_bins": int(n_bins),
+            "viz_bins": int(eff_viz_bins),
+            "plot_bounds": [[float(lo), float(hi)] for lo, hi in bounds] if explicit_cv_bounds is not None else None,
             "dat_files": dat_files,
         },
     )

@@ -219,6 +219,7 @@ DEFAULT_COLVAR_VIZ_CONFIG: dict[str, Any] = {
     "cv_bounds": None,
     "grid_spacing": None,
     "n_bins": 40,
+    "viz_bins": None,
     "traj_xyz": None,
     "qbc_xyz": None,
     "soap_xyz": None,
@@ -1020,6 +1021,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
     cv_viz_cfg = blocks.get("colvar_viz")
     if cv_viz_cfg:
         n_cv = _validate_cv_common_fields("transversal.colvar_viz", cv_viz_cfg)
+
+        viz_bins = cv_viz_cfg.get("viz_bins")
+        if viz_bins is not None and (
+            isinstance(viz_bins, bool) or not isinstance(viz_bins, int) or viz_bins < 1
+        ):
+            raise ConfigError(
+                f"transversal.colvar_viz.viz_bins={viz_bins!r} must be null or an integer >= 1."
+            )
 
         p_pairs = cv_viz_cfg.get("plot_pairs")
         if p_pairs is not None:

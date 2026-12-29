@@ -20,6 +20,25 @@ _MACE_EPOCH_RE = re.compile(
 _VALID_DEFAULT_RE = re.compile(r"\|\s*valid_Default\s*\|\s*([\d\.]+)\s*\|\s*([\d\.]+)\s*\|")
 _FIRST_SNAP_RE = re.compile(r"^\s*FIRST_SNAPSHOT\s+(\d+)", re.IGNORECASE | re.MULTILINE)
 _LAST_SNAP_RE = re.compile(r"^\s*LAST_SNAPSHOT\s+(\d+)", re.IGNORECASE | re.MULTILINE)
+_SLURM_FAILURE_PREFIXES = ("FAILED", "TIMEOUT", "CANCELLED", "OUT_OF_MEMORY")
+_ERR_CRASH_RE = re.compile(
+    r"(Segmentation fault|Traceback|OutOfMemoryError|CUDA error)", re.IGNORECASE
+)
+_NUM_RE = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+
+
+def _valid_head_regex(head: str) -> re.Pattern[str]:
+    esc = re.escape(head)
+    return re.compile(
+        rf"\|\s*valid_{esc}\s*\|\s*([\d\.eE+\-]+)\s*\|\s*([\d\.eE+\-]+)\s*\|(?:\s*([\d\.eE+\-]+)\s*\|)?"
+    )
+
+
+def _is_slurm_failure_state(state: str | None) -> bool:
+    if not state:
+        return False
+    upper = state.strip().upper()
+    return any(upper.startswith(prefix) for prefix in _SLURM_FAILURE_PREFIXES)
 
 
 def format_duration(seconds: float | None) -> str:
@@ -65,10 +84,37 @@ def query_squeue_jobs(enabled: bool = True) -> dict[str, dict[str, str]]:
 
 def _extract_metrics_snippet(rest: str) -> str:
     pairs: list[str] = []
-    for key in ("loss", "RMSE_E", "RMSE_F"):
-        match = re.search(rf"\b({key})\s*=\s*([^\s,]+(?:\s*meV(?:/A)?)?)", rest)
-        if match:
-            pairs.append(f"{match.group(1)}={match.group(2).strip()}")
+
+    m_loss = re.search(r"\bloss\s*=\s*([^\s,]+)", rest)
+    if m_loss:
+        pairs.append(f"loss={m_loss.group(1).strip()}")
+
+    m_e = re.search(
+        rf"\bRMSE_E(?:_per_atom)?\s*=\s*{_NUM_RE}(?:\s*(meV(?:\s*/\s*atom)?))?",
+        rest,
+    )
+    if m_e:
+        pairs.append(f"RMSE_E={m_e.group(1).strip()} meV/atom")
+
+    m_f = re.search(
+        rf"\bRMSE_F\s*=\s*{_NUM_RE}(?:\s*(meV\s*/\s*(?:A|Å)))?",
+        rest,
+    )
+    if m_f:
+        pairs.append(f"RMSE_F={m_f.group(1).strip()} meV/A")
+
+    m_s = re.search(
+        rf"\bRMSE_(?:S|stress)\s*=\s*{_NUM_RE}(?:\s*((?:meV|eV|GPa|MPa|kbar|bar|Ry|Ha)(?:\s*/\s*(?:A\^?3|Å\^?3|bohr\^?3))?))?",
+        rest,
+        re.IGNORECASE,
+    )
+    if m_s:
+        unit = re.sub(r"\s*/\s*", "/", m_s.group(2).strip()) if m_s.group(2) else ""
+        if unit:
+            pairs.append(f"RMSE_S={m_s.group(1).strip()} {unit}")
+        else:
+            pairs.append(f"RMSE_S={m_s.group(1).strip()}")
+
     if pairs:
         return ", ".join(pairs)
     cleaned = rest.strip()
@@ -176,7 +222,9 @@ def inspect_mace_training(
     train_root = r_dir / mt_cfg.get("dirname", "06_MACE_TRAINING")
     max_epochs = int(mt_cfg.get("common_args", {}).get("max_num_epochs", 1100))
     slurm_out_name = str(mt_cfg.get("slurm", {}).get("output", "lammps.out"))
+    slurm_err_name = str(mt_cfg.get("slurm", {}).get("error", "lammps.err"))
     job_name_tpl = str(mt_cfg.get("slurm", {}).get("job_name", "ft_seed_{{SEED}}"))
+    valid_head_re = _valid_head_regex(head)
 
     runs_status: list[dict[str, Any]] = []
     for run in mt_cfg.get("runs", []):
@@ -190,18 +238,52 @@ def inspect_mace_training(
 
         log_path = run_dir / "mace_training.log"
         slurm_out_path = run_dir / slurm_out_name
+        slurm_err_path = run_dir / slurm_err_name
+        if not slurm_err_path.is_file() and slurm_err_name != "lammps.err":
+            fallback_err = run_dir / "lammps.err"
+            if fallback_err.is_file():
+                slurm_err_path = fallback_err
+
         parsed = parse_mace_training_log(log_path, head=head)
+        last_metrics = parsed["last_metrics"]
 
         slurm_done = False
         slurm_phase2 = False
+        valid_head_matches: list[re.Match[str]] = []
         if slurm_out_path.is_file():
             slurm_text = slurm_out_path.read_text(encoding="utf-8", errors="replace")
-            if _VALID_DEFAULT_RE.search(slurm_text) or "Job completed successfully!" in slurm_text:
+            valid_head_matches = list(valid_head_re.finditer(slurm_text))
+            if valid_head_matches or "Job completed successfully!" in slurm_text:
                 slurm_done = True
             if "Starting final phase" in slurm_text:
                 slurm_phase2 = True
+            if last_metrics == "-" and valid_head_matches:
+                vm = valid_head_matches[-1]
+                vparts = [f"RMSE_E={vm.group(1)} meV/atom", f"RMSE_F={vm.group(2)} meV/A"]
+                if vm.group(3):
+                    vparts.append(f"RMSE_S={vm.group(3)}")
+                last_metrics = ", ".join(vparts)
 
-        if slurm_done:
+        err_has_crash = False
+        if slurm_err_path.is_file():
+            err_text = slurm_err_path.read_text(encoding="utf-8", errors="replace")
+            err_has_crash = bool(_ERR_CRASH_RE.search(err_text))
+
+        job_name = job_name_tpl.replace("{{SEED}}", str(seed)).replace("{{RUN_ID}}", str(run_id))
+        sq_info = (squeue_jobs or {}).get(job_name)
+        sq_state = sq_info["state"] if sq_info else None
+
+        has_completed_epochs_or_metrics = (
+            parsed["current_epoch"] is not None
+            or parsed["last_metrics"] != "-"
+            or bool(valid_head_matches)
+        )
+
+        if _is_slurm_failure_state(sq_state):
+            status = "FAILED"
+        elif err_has_crash and not has_completed_epochs_or_metrics:
+            status = "FAILED"
+        elif slurm_done:
             status = "DONE"
         elif not run_dir.exists() or (not parsed["exists"] and not slurm_phase2):
             status = "NOT_STARTED"
@@ -209,9 +291,6 @@ def inspect_mace_training(
             status = "PHASE2"
         else:
             status = "RUNNING_P1"
-
-        job_name = job_name_tpl.replace("{{SEED}}", str(seed)).replace("{{RUN_ID}}", str(run_id))
-        sq_info = (squeue_jobs or {}).get(job_name)
 
         eta_max_sec: float | None = None
         if status == "DONE":
@@ -227,13 +306,13 @@ def inspect_mace_training(
                 "name": run["name"],
                 "run_dir": to_posix_path(run_dir),
                 "status": status,
-                "squeue_state": sq_info["state"] if sq_info else None,
+                "squeue_state": sq_state,
                 "current_epoch": parsed["current_epoch"],
                 "max_num_epochs": max_epochs,
                 "avg_dt_steady_sec": parsed["avg_dt_steady"],
                 "elapsed_sec": parsed["elapsed_sec"],
                 "eta_max_sec": eta_max_sec,
-                "last_metrics": parsed["last_metrics"],
+                "last_metrics": last_metrics,
             }
         )
 
@@ -565,11 +644,16 @@ def format_monitor_report(snapshot: dict[str, Any]) -> str:
     mt = snapshot.get("mace_training")
     if mt and mt.get("configured"):
         lines.append(f"[MACE TRAINING] head={mt['head']} | max_num_epochs={mt['max_num_epochs']}")
-        lines.append(
-            f"{'Seed/Run':<16}{'Status':<14}{'Epoch':<10}{'s/ep (ep>0)':<14}"
-            f"{'Elapsed':<12}{'ETA (max)':<12}{'Last Metrics'}"
-        )
-        lines.append("-" * 90)
+        headers = [
+            "Seed/Run",
+            "Status",
+            "Epoch",
+            "s/ep (ep>0)",
+            "Elapsed",
+            "ETA (max)",
+            "Last Metrics",
+        ]
+        rows: list[list[str]] = []
         for r in mt["runs"]:
             seed_lbl = f"seed_{r['seed']} (#{r['id']})"
             status_lbl = r["status"] + (f" ({r['squeue_state']})" if r["squeue_state"] else "")
@@ -577,10 +661,18 @@ def format_monitor_report(snapshot: dict[str, Any]) -> str:
             dt_lbl = f"{r['avg_dt_steady_sec']:.2f}s" if r["avg_dt_steady_sec"] is not None else "-"
             el_lbl = format_duration(r["elapsed_sec"])
             eta_lbl = format_duration(r["eta_max_sec"])
-            lines.append(
-                f"{seed_lbl:<16}{status_lbl:<14}{ep_lbl:<10}{dt_lbl:<14}"
-                f"{el_lbl:<12}{eta_lbl:<12}{r['last_metrics']}"
-            )
+            rows.append([seed_lbl, status_lbl, ep_lbl, dt_lbl, el_lbl, eta_lbl, str(r["last_metrics"])])
+
+        col_widths = [
+            max([len(headers[i]), *[len(row[i]) for row in rows]]) for i in range(6)
+        ]
+        sep = "  "
+        header_line = sep.join(f"{headers[i]:<{col_widths[i]}}" for i in range(6)) + sep + headers[6]
+        rule_len = max(90, len(header_line))
+        lines.append(header_line)
+        lines.append("-" * rule_len)
+        for row in rows:
+            lines.append(sep.join(f"{row[i]:<{col_widths[i]}}" for i in range(6)) + sep + row[6])
         lines.append("")
 
     ref = snapshot.get("cp2k_reftraj")
@@ -589,24 +681,57 @@ def format_monitor_report(snapshot: dict[str, Any]) -> str:
             lines.append(
                 f"[CP2K REFTRAJ] chunks={ref['n_chunks']} | overall={ref['status']}"
             )
-            lines.append(
-                f"{'Chunk':<14}{'Status':<22}{'Done/Total':<14}{'%':>8}  {'Restarts':>8}  {'Skipped':>8}"
-            )
-            lines.append("-" * 78)
+            ch_headers = ["Chunk", "Status", "Done/Total", "%", "Restarts", "Skipped"]
+            ch_rows: list[list[str]] = []
             for ch in ref["chunks"]:
                 c_tot = str(ch["total_snaps"]) if ch["total_snaps"] is not None else "?"
                 c_st = ch["status"] + (f" ({ch['squeue_state']})" if ch["squeue_state"] else "")
                 c_prog = f"{ch['done_snaps']}/{c_tot}"
-                lines.append(
-                    f"{ch['chunk_id']:<14}{c_st:<22}{c_prog:<14}"
-                    f"{ch['percent_done']:>7.1f}%  {ch['restart_count']:>8d}  {ch['skipped_count']:>8d}"
+                ch_rows.append(
+                    [
+                        str(ch["chunk_id"]),
+                        c_st,
+                        c_prog,
+                        f"{ch['percent_done']:.1f}%",
+                        str(ch["restart_count"]),
+                        str(ch["skipped_count"]),
+                    ]
                 )
-            lines.append("-" * 78)
             tot_lbl = str(ref["total_snaps"]) if ref["total_snaps"] is not None else "?"
             tot_prog = f"{ref['max_done_snap']}/{tot_lbl}"
+            tot_row = [
+                "TOTAL",
+                str(ref["status"]),
+                tot_prog,
+                f"{ref['percent_done']:.1f}%",
+                str(ref["restart_count"]),
+                str(ref["skipped_count"]),
+            ]
+            all_ch_rows = ch_rows + [tot_row]
+            ch_widths = [
+                max([len(ch_headers[i]), *[len(r[i]) for r in all_ch_rows]]) for i in range(6)
+            ]
+            sep = "  "
+            ch_header_line = sep.join(
+                f"{ch_headers[i]:<{ch_widths[i]}}" if i < 3 else f"{ch_headers[i]:>{ch_widths[i]}}"
+                for i in range(6)
+            )
+            ch_rule_len = max(78, len(ch_header_line))
+            lines.append(ch_header_line)
+            lines.append("-" * ch_rule_len)
+            for r in ch_rows:
+                lines.append(
+                    sep.join(
+                        f"{r[i]:<{ch_widths[i]}}" if i < 3 else f"{r[i]:>{ch_widths[i]}}"
+                        for i in range(6)
+                    )
+                )
+            lines.append("-" * ch_rule_len)
             lines.append(
-                f"{'TOTAL':<14}{ref['status']:<22}{tot_prog:<14}"
-                f"{ref['percent_done']:>7.1f}%  {ref['restart_count']:>8d}  {ref['skipped_count']:>8d}"
+                sep.join(
+                    f"{tot_row[i]:<{ch_widths[i]}}" if i < 3 else f"{tot_row[i]:>{ch_widths[i]}}"
+                    for i in range(6)
+                )
             )
             lines.append("")
         else:

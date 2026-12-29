@@ -83,13 +83,35 @@ def _install_fake_matplotlib(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def _use(backend: str, *a, **kw) -> None:
         backends_used.append(backend)
 
+    class _FakeCmap:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.bad: str | None = None
+
+        def copy(self) -> "_FakeCmap":
+            return _FakeCmap(self.name)
+
+        def set_bad(self, color: str) -> None:
+            self.bad = color
+
+    class _FakeLogNorm:
+        def __init__(self, vmin: float = 1.0, vmax: float = 10.0) -> None:
+            self.vmin = vmin
+            self.vmax = vmax
+
+    fake_colors = types.ModuleType("matplotlib.colors")
+    fake_colors.LogNorm = _FakeLogNorm  # type: ignore[attr-defined]
+
     fake_mpl.use = _use  # type: ignore[attr-defined]
+    fake_mpl.colors = fake_colors  # type: ignore[attr-defined]
     fake_plt = types.ModuleType("matplotlib.pyplot")
     fake_plt.subplots = lambda *a, **kw: (_FakeFig(), _FakeAx())  # type: ignore[attr-defined]
+    fake_plt.get_cmap = lambda name: _FakeCmap(name)  # type: ignore[attr-defined]
     fake_plt.close = lambda *a, **kw: None  # type: ignore[attr-defined]
     fake_mpl.pyplot = fake_plt  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.colors", fake_colors)
     monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
     return backends_used
 
@@ -593,4 +615,173 @@ def test_colvar_stride_alignment_upper_boundary_and_header_overwrite(tmp_path: P
     grid_sp = build_nd_grid(pts_bounds, grid_spacing=[0.25], cv_bounds=[[0.0, 1.0]])
     assert grid_sp["n_in_bounds"] == 3
     assert 2 in grid_sp["cell_to_positions"][(3,)]
+
+
+def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
+    tmp_path: Path, make_v2_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leyla.blocks.colvar_viz.plotter import (
+        compute_padded_bounds,
+        generate_colvar_outputs,
+        resolve_viz_bins,
+    )
+
+    # 1) viz_bins resolution & config validation
+    assert resolve_viz_bins(n_bins=40, viz_bins=None, grid_spacing=None) == 80
+    assert resolve_viz_bins(n_bins=20, viz_bins=None, grid_spacing=None) == 80
+    assert resolve_viz_bins(n_bins=60, viz_bins=None, grid_spacing=None) == 120
+    assert resolve_viz_bins(n_bins=40, viz_bins=150, grid_spacing=None) == 150
+    assert resolve_viz_bins(n_bins=40, viz_bins=None, grid_spacing=[0.1, 0.1]) == 40
+
+    cfg_path, cfg = make_v2_config()
+    cfg["transversal"] = {"colvar_viz": {"viz_bins": 0}}
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError, match="viz_bins"):
+        load_config(cfg_path)
+
+    # 2) 4% axis padding when explicit_bounds is None vs exact bounds when provided
+    pts = np.array([[0.0, 10.0], [10.0, 30.0]], dtype=np.float64)
+    padded = compute_padded_bounds(pts, explicit_bounds=None, pad_frac=0.04)
+    assert padded[0] == pytest.approx((-0.4, 10.4))
+    assert padded[1] == pytest.approx((9.2, 30.8))
+    exact = compute_padded_bounds(pts, explicit_bounds=[[1.0, 9.0], [12.0, 28.0]], pad_frac=0.04)
+    assert exact == [(1.0, 9.0), (12.0, 28.0)]
+
+    # 3) Record matplotlib calls for 01_cv_background.png (viridis, white bad, LogNorm, colorbar, contours, N=...)
+    events: dict[str, list] = {
+        "cmaps": [],
+        "imshow": [],
+        "contours": [],
+        "cbar_labels": [],
+        "titles": [],
+        "xlims": [],
+        "ylims": [],
+    }
+
+    class _RecCmap:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.bad: str | None = None
+
+        def copy(self):
+            c = _RecCmap(self.name)
+            events["cmaps"].append(c)
+            return c
+
+        def set_bad(self, color: str) -> None:
+            self.bad = color
+
+    class _RecLogNorm:
+        def __init__(self, vmin: float = 1.0, vmax: float = 10.0) -> None:
+            self.vmin = vmin
+            self.vmax = vmax
+
+    class _RecCbar:
+        def set_label(self, label: str) -> None:
+            events["cbar_labels"].append(label)
+
+    class _RecAx:
+        def imshow(self, data, *a, **kw):
+            events["imshow"].append((data, kw))
+            return object()
+
+        def contour(self, *a, **kw):
+            events["contours"].append(kw)
+            return object()
+
+        def scatter(self, *a, **kw):
+            return object()
+
+        def set_xlim(self, lo, hi) -> None:
+            events["xlims"].append((lo, hi))
+
+        def set_ylim(self, lo, hi) -> None:
+            events["ylims"].append((lo, hi))
+
+        def set_xlabel(self, *a, **kw) -> None:
+            pass
+
+        def set_ylabel(self, *a, **kw) -> None:
+            pass
+
+        def set_title(self, title: str) -> None:
+            events["titles"].append(title)
+
+        def legend(self, *a, **kw) -> None:
+            pass
+
+        def grid(self, *a, **kw) -> None:
+            pass
+
+    class _RecFig:
+        def colorbar(self, *a, **kw):
+            return _RecCbar()
+
+        def tight_layout(self) -> None:
+            pass
+
+        def savefig(self, path, *a, **kw) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+
+    fake_mpl = types.ModuleType("matplotlib")
+    fake_mpl.use = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_colors = types.ModuleType("matplotlib.colors")
+    fake_colors.LogNorm = _RecLogNorm  # type: ignore[attr-defined]
+    fake_plt = types.ModuleType("matplotlib.pyplot")
+    fake_plt.subplots = lambda *a, **kw: (_RecFig(), _RecAx())  # type: ignore[attr-defined]
+    fake_plt.get_cmap = lambda name: _RecCmap(name)  # type: ignore[attr-defined]
+    fake_plt.close = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_mpl.colors = fake_colors  # type: ignore[attr-defined]
+    fake_mpl.pyplot = fake_plt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.colors", fake_colors)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
+
+    rng = np.random.default_rng(7)
+    bg_cv = np.vstack(
+        [
+            rng.normal([0.0, 0.0], 0.5, size=(100, 2)),
+            rng.normal([2.0, 2.0], 0.4, size=(100, 2)),
+        ]
+    )
+    out = generate_colvar_outputs(
+        tmp_path / "viz_pub",
+        cv_labels=["cv0", "cv1"],
+        bg_indices=np.arange(len(bg_cv)),
+        bg_cv=bg_cv,
+        grid_info={"in_bounds_mask": np.ones(len(bg_cv), dtype=bool), "bounds": [(0, 1), (0, 1)]},
+        plot_pairs=[(0, 1)],
+        n_bins=40,
+        viz_bins=None,
+        explicit_cv_bounds=None,
+        grid_spacing=None,
+    )
+
+    assert (tmp_path / "viz_pub" / "01_cv_background.png").is_file()
+    assert events["cmaps"][0].name == "viridis"
+    assert events["cmaps"][0].bad == "white"
+    im_data, im_kw = events["imshow"][0]
+    assert im_data.shape == (80, 80)  # decoupled viz_bins = max(2*40, 80)
+    assert isinstance(im_kw["norm"], _RecLogNorm)
+    assert "Frame count (log scale)" in events["cbar_labels"]
+    assert len(events["contours"]) >= 1
+    assert "N = 200" in events["titles"][0]
+
+    # Axis limits include 4% padding beyond raw min/max
+    raw_x0, raw_x1 = float(np.min(bg_cv[:, 0])), float(np.max(bg_cv[:, 0]))
+    assert events["xlims"][0][0] < raw_x0
+    assert events["xlims"][0][1] > raw_x1
+
+    # 4) Standalone replot_colvar.py syntax, zero leyla imports, new style markers
+    replot_src = Path(out["replot_script"]).read_text(encoding="utf-8")
+    tree = ast.parse(replot_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(not alias.name.startswith("leyla") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module or "").startswith("leyla")
+    assert "VIZ_BINS = 80" in replot_src
+    assert "LogNorm" in replot_src
+    assert "contour(" in replot_src
+    assert "Frame count (log scale)" in replot_src
 

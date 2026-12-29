@@ -298,7 +298,9 @@ blocks:
       correlation: 3
       r_max: 7
       enable_cueq: "True"
-      cueq_conv_fusion: "True"
+      # Keep False by default: cueq_conv_fusion="True" in float64 with pt_train_file
+      # can trigger CUDA segfaults on 0-edge configurations.
+      cueq_conv_fusion: "False"
       batch_size: 10
       ema: true
       error_table: "PerAtomRMSE"
@@ -428,7 +430,8 @@ transversal:
     plot_pairs: null                    # For 3+ CVs: e.g. [[0, 1], [0, 2]]; null plots all ordered pairs
     cv_bounds: null                     # Optional [[min0, max0], [min1, max1], ...] zoom/filter; null = auto
     grid_spacing: null                  # Optional [dx, dy, ...] binning step; null uses n_bins
-    n_bins: 40                          # Bins per axis when grid_spacing is null
+    n_bins: 40                          # Bins per axis when grid_spacing is null (coverage/statistics grid)
+    viz_bins: null                      # Visual histogram resolution for plots (null = max(2*n_bins, 80))
 
     # Optional overlay sources (skipped cleanly if null/missing on disk)
     traj_xyz: null                      # Auto default: Step 1 output (01_LAMMPS_TO_XYZ/traj.xyz)

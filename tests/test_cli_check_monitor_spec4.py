@@ -257,3 +257,215 @@ def test_cli_check_and_monitor_end_to_end(tmp_path: Path, capsys, make_v2_config
     txt_out = capsys.readouterr().out
     assert "[MACE TRAINING]" in txt_out
     assert "[CP2K REFTRAJ]" not in txt_out
+
+
+def test_monitor_head_metrics_with_conditional_stress(tmp_path: Path, make_v2_config):
+    cfg_path, cfg = make_v2_config()
+    cfg["blocks"]["mace_training"]["runs"] = [
+        {"id": 1, "name": "s1", "seed": 101},
+        {"id": 2, "name": "s2", "seed": 202},
+    ]
+    cfg["blocks"]["mace_training"]["common_args"]["max_num_epochs"] = 50
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    loaded = load_config(cfg_path)
+    train_dir = tmp_path / "06_MACE_TRAINING"
+
+    # Seed 101: has RMSE_E_per_atom + RMSE_F on Default (no stress), plus noisy pt_head with stress
+    d1 = train_dir / "run_seed_101"
+    d1.mkdir(parents=True)
+    (d1 / "mace_training.log").write_text(
+        "\n".join(
+            [
+                "2026-12-17 10:00:00.000 INFO: Epoch 1: head: Default, loss=0.3100, RMSE_E_per_atom=4.2 meV, RMSE_F=21.5 meV / A",
+                "2026-12-17 10:00:05.000 INFO: Epoch 1: head: pt_head, loss=9.9999, RMSE_E_per_atom=99.9 meV, RMSE_F=888.8 meV / A, RMSE_S=77.7 meV / A^3",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Seed 202: NPT training with RMSE_S on Default
+    d2 = train_dir / "run_seed_202"
+    d2.mkdir(parents=True)
+    (d2 / "mace_training.log").write_text(
+        "2026-12-17 10:00:00.000 INFO: Epoch 2: head: Default, loss=0.1900, RMSE_E_per_atom=3.1 meV, RMSE_F=18.2 meV/A, RMSE_stress=1.45 meV / A^3\n",
+        encoding="utf-8",
+    )
+
+    p1 = parse_mace_training_log(d1 / "mace_training.log", head="Default")
+    assert "loss=0.3100" in p1["last_metrics"]
+    assert "RMSE_E=4.2 meV/atom" in p1["last_metrics"]
+    assert "RMSE_F=21.5 meV/A" in p1["last_metrics"]
+    assert "RMSE_S" not in p1["last_metrics"]
+    assert "99.9" not in p1["last_metrics"]
+    assert "888.8" not in p1["last_metrics"]
+
+    p2 = parse_mace_training_log(d2 / "mace_training.log", head="Default")
+    assert "RMSE_E=3.1 meV/atom" in p2["last_metrics"]
+    assert "RMSE_F=18.2 meV/A" in p2["last_metrics"]
+    assert "RMSE_S=1.45 meV/A^3" in p2["last_metrics"]
+
+    snap = collect_monitor_snapshot(loaded, tmp_path, only="training", head="Default", use_squeue=False)
+    by_seed = {r["seed"]: r for r in snap["mace_training"]["runs"]}
+    assert "RMSE_S" not in by_seed[101]["last_metrics"]
+    assert "RMSE_S=1.45 meV/A^3" in by_seed[202]["last_metrics"]
+
+
+def test_monitor_silent_crash_detection_and_slurm_failure(tmp_path: Path, make_v2_config):
+    cfg_path, cfg = make_v2_config()
+    cfg["blocks"]["mace_training"]["runs"] = [
+        {"id": 1, "name": "s1", "seed": 111},
+        {"id": 2, "name": "s2", "seed": 222},
+    ]
+    cfg["blocks"]["mace_training"]["slurm"]["job_name"] = "ft_seed_{{SEED}}"
+    cfg["blocks"]["mace_training"]["slurm"]["output"] = "lammps.out"
+    cfg["blocks"]["mace_training"]["slurm"]["error"] = "lammps.err"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    loaded = load_config(cfg_path)
+    train_dir = tmp_path / "06_MACE_TRAINING"
+
+    # Seed 111: stale "Job completed successfully!" in .out, NO epochs/metrics, Segmentation fault in .err
+    d1 = train_dir / "run_seed_111"
+    d1.mkdir(parents=True)
+    (d1 / "lammps.out").write_text("Job completed successfully!\n", encoding="utf-8")
+    (d1 / "lammps.err").write_text("srun: error: Segmentation fault (core dumped)\n", encoding="utf-8")
+
+    # Seed 222: valid epochs, but SLURM state is TIMEOUT
+    d2 = train_dir / "run_seed_222"
+    d2.mkdir(parents=True)
+    (d2 / "mace_training.log").write_text(
+        "2026-12-17 10:00:00.000 INFO: Epoch 10: head: Default, loss=0.5\n",
+        encoding="utf-8",
+    )
+
+    from leyla.core.monitor import inspect_mace_training
+
+    res = inspect_mace_training(
+        loaded,
+        tmp_path,
+        head="Default",
+        squeue_jobs={"ft_seed_222": {"job_id": "99", "job_name": "ft_seed_222", "state": "TIMEOUT", "elapsed": "24:00:00"}},
+    )
+    by_seed = {r["seed"]: r for r in res["runs"]}
+    assert by_seed[111]["status"] == "FAILED"
+    assert by_seed[222]["status"] == "FAILED"
+
+
+def test_monitor_table_spacing_no_collision():
+    from leyla.core.monitor import format_monitor_report
+
+    snap = {
+        "timestamp": "2026-12-29 12:00:00",
+        "root_dir": "/tmp/run",
+        "mace_training": {
+            "configured": True,
+            "head": "Default",
+            "max_num_epochs": 1000,
+            "runs": [
+                {
+                    "id": 8,
+                    "seed": 833,
+                    "status": "RUNNING_P1",
+                    "squeue_state": "RUNNING",
+                    "current_epoch": 86,
+                    "avg_dt_steady_sec": 12.34,
+                    "elapsed_sec": 1000.0,
+                    "eta_max_sec": 5000.0,
+                    "last_metrics": "loss=0.1234, RMSE_E=3.2 meV/atom, RMSE_F=15.0 meV/A",
+                }
+            ],
+        },
+    }
+    report = format_monitor_report(snap)
+    assert "RUNNING)86" not in report
+    assert "RUNNING_P1 (RUNNING)  86" in report
+
+
+def test_monitor_subdirectory_root_discovery(tmp_path: Path, capsys, make_v2_config):
+    cfg_path, cfg = _populate_valid_workspace(tmp_path, make_v2_config)
+    (tmp_path / "leyla_state.json").write_text("{}", encoding="utf-8")
+
+    # 2 levels deep with snapshot leyla_config.yaml but NO leyla_state.json
+    sub_run = tmp_path / "06_MACE_TRAINING" / "run_seed_833"
+    sub_run.mkdir(parents=True)
+    (sub_run / "leyla_config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Omitting --config auto-discovers project root
+    rc = cli_main(["monitor", "--root", str(sub_run), "--no-squeue", "--only", "training"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[INFO] Detected LEYLA project root at" in out
+    assert str(tmp_path).replace("\\", "/") in out
+
+    # JSON mode sends [INFO] to stderr so stdout stays valid JSON
+    rc_json = cli_main(["monitor", "--root", str(sub_run), "--no-squeue", "--only", "training", "--json"])
+    assert rc_json == 0
+    captured = capsys.readouterr()
+    assert "[INFO] Detected LEYLA project root at" in captured.err
+    payload = json.loads(captured.out)
+    assert payload["root_dir"] == str(tmp_path).replace("\\", "/")
+
+    # Explicit --config does NOT override root
+    explicit_cfg = sub_run / "leyla_config.yaml"
+    rc_exp = cli_main(
+        ["monitor", "--config", str(explicit_cfg), "--root", str(sub_run), "--no-squeue", "--only", "training", "--json"]
+    )
+    assert rc_exp == 0
+    captured_exp = capsys.readouterr()
+    assert "Detected LEYLA project root" not in captured_exp.err
+    assert json.loads(captured_exp.out)["root_dir"] == str(sub_run).replace("\\", "/")
+
+    # 4 levels deep (> max_levels=3) is NOT auto-discovered
+    deep_dir = tmp_path / "a" / "b" / "c" / "d"
+    deep_dir.mkdir(parents=True)
+    from leyla.cli import discover_project_root
+
+    assert discover_project_root(deep_dir, max_levels=3) is None
+
+
+def test_monitor_real_mace_0318_leonardo_lines(tmp_path: Path):
+    # Real NVT log lines from MACE 0.3.18 on Leonardo (multi-space padding, "meV / A", RMSE_stress=None)
+    nvt_log = tmp_path / "mace_nvt.log"
+    nvt_log.write_text(
+        "\n".join(
+            [
+                "2026-12-29 23:12:11.904 INFO: Epoch 1496: head: pt_head, loss=0.00231651, RMSE_E_per_atom=   37.10 meV, RMSE_F=   60.67 meV / A, RMSE_stress=None meV / A^3",
+                "2026-12-29 23:12:12.000 INFO: Epoch 1496: head: Default, loss=0.00324092, RMSE_E_per_atom=    1.14 meV, RMSE_F=   61.34 meV / A, RMSE_stress=None meV / A^3",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed_nvt = parse_mace_training_log(nvt_log, head="Default")
+    assert parsed_nvt["current_epoch"] == 1496
+    lm_nvt = parsed_nvt["last_metrics"]
+    assert "loss=0.00324092" in lm_nvt
+    assert "RMSE_E=1.14 meV/atom" in lm_nvt
+    assert "RMSE_F=61.34 meV/A" in lm_nvt
+    assert "37.10" not in lm_nvt
+    assert "60.67" not in lm_nvt
+    assert "None" not in lm_nvt
+    assert "RMSE_S" not in lm_nvt
+
+    # NPT variant with numeric RMSE_stress and multi-space padding
+    npt_log = tmp_path / "mace_npt.log"
+    npt_log.write_text(
+        "\n".join(
+            [
+                "2026-12-29 23:12:11.904 INFO: Epoch 1496: head: pt_head, loss=0.00231651, RMSE_E_per_atom=   37.10 meV, RMSE_F=   60.67 meV / A, RMSE_stress=   99.99 meV / A^3",
+                "2026-12-29 23:12:12.000 INFO: Epoch 1496: head: Default, loss=0.00324092, RMSE_E_per_atom=    1.14 meV, RMSE_F=   61.34 meV / A, RMSE_stress=   12.34 meV / A^3",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed_npt = parse_mace_training_log(npt_log, head="Default")
+    assert parsed_npt["current_epoch"] == 1496
+    lm_npt = parsed_npt["last_metrics"]
+    assert "loss=0.00324092" in lm_npt
+    assert "RMSE_E=1.14 meV/atom" in lm_npt
+    assert "RMSE_F=61.34 meV/A" in lm_npt
+    assert "RMSE_S=12.34 meV/A^3" in lm_npt
+    assert "37.10" not in lm_npt
+    assert "60.67" not in lm_npt
+    assert "99.99" not in lm_npt

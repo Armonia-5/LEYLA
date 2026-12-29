@@ -159,6 +159,8 @@ def test_cv_space_id_mismatch_and_use_previous_cv_headers_false(
     # Stub fake matplotlib for colvar_viz
     fake_mpl = types.ModuleType("matplotlib")
     fake_mpl.use = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_colors = types.ModuleType("matplotlib.colors")
+    fake_colors.LogNorm = lambda vmin=1.0, vmax=10.0: (vmin, vmax)  # type: ignore[attr-defined]
     fake_plt = types.ModuleType("matplotlib.pyplot")
     fake_fig = types.SimpleNamespace(
         colorbar=lambda *a, **kw: types.SimpleNamespace(set_label=lambda *x: None),
@@ -169,6 +171,7 @@ def test_cv_space_id_mismatch_and_use_previous_cv_headers_false(
         hist=lambda *a, **kw: None,
         plot=lambda *a, **kw: None,
         imshow=lambda *a, **kw: None,
+        contour=lambda *a, **kw: None,
         scatter=lambda *a, **kw: None,
         set_xlim=lambda *a, **kw: None,
         set_ylim=lambda *a, **kw: None,
@@ -178,10 +181,14 @@ def test_cv_space_id_mismatch_and_use_previous_cv_headers_false(
         legend=lambda *a, **kw: None,
         grid=lambda *a, **kw: None,
     )
+    fake_cmap = types.SimpleNamespace(copy=lambda: types.SimpleNamespace(set_bad=lambda *a: None))
     fake_plt.subplots = lambda *a, **kw: (fake_fig, fake_ax)  # type: ignore[attr-defined]
+    fake_plt.get_cmap = lambda *a, **kw: fake_cmap  # type: ignore[attr-defined]
     fake_plt.close = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_mpl.colors = fake_colors  # type: ignore[attr-defined]
     fake_mpl.pyplot = fake_plt  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.colors", fake_colors)
     monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
 
     cfg_path, cfg = make_v2_config()
