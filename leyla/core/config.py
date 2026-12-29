@@ -336,6 +336,15 @@ DEFAULT_MODEL_EXPORT_CONFIG: dict[str, Any] = {
         "atomic_numbers": "auto",
         "extra_args": [],
     },
+    "turbomace": {
+        "output_suffix": ".tmace",
+        "head": None,
+        "filter_elements": True,
+        "merge_symcon": None,
+        "factor_symcon": False,
+        "extra_args": [],
+        "export_bin": "turbomace-export",
+    },
     "slurm": {
         "profile": "gpu_boost",
         "gres": "gpu:1",
@@ -463,7 +472,7 @@ def normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
             raise ConfigError("blocks.model_export must be a mapping.")
         merged_me = copy.deepcopy(DEFAULT_MODEL_EXPORT_CONFIG)
         for key, val in raw_me.items():
-            if key in ("lammps_pt", "symmetrix", "slurm"):
+            if key in ("lammps_pt", "symmetrix", "turbomace", "slurm"):
                 if not isinstance(val, dict):
                     raise ConfigError(f"blocks.model_export.{key} must be a mapping.")
                 merged_sub = copy.deepcopy(merged_me[key])
@@ -925,10 +934,10 @@ def validate_config(cfg: dict[str, Any]) -> None:
         if not isinstance(formats, list) or not formats:
             raise ConfigError("blocks.model_export.formats must be a non-empty list.")
         for fmt in formats:
-            if str(fmt).strip() not in ("lammps_pt", "symmetrix"):
+            if str(fmt).strip() not in ("lammps_pt", "symmetrix", "turbomace"):
                 raise ConfigError(
                     f"blocks.model_export.formats contains invalid format '{fmt}' "
-                    "(expected 'lammps_pt' or 'symmetrix')."
+                    "(expected 'lammps_pt', 'symmetrix', or 'turbomace')."
                 )
 
         me_models = me_cfg.get("models")
@@ -978,6 +987,39 @@ def validate_config(cfg: dict[str, Any]) -> None:
         extra_args = sym_cfg.get("extra_args", [])
         if not isinstance(extra_args, list) or any(not isinstance(a, str) for a in extra_args):
             raise ConfigError("blocks.model_export.symmetrix.extra_args must be a list of strings.")
+
+        tm_cfg = me_cfg.get("turbomace", {})
+        if not isinstance(tm_cfg, dict):
+            raise ConfigError("blocks.model_export.turbomace must be a mapping.")
+        tm_suffix = tm_cfg.get("output_suffix", ".tmace")
+        if not isinstance(tm_suffix, str) or not tm_suffix.strip():
+            raise ConfigError(
+                "blocks.model_export.turbomace.output_suffix must be a non-empty string."
+            )
+        tm_head = tm_cfg.get("head")
+        if tm_head is not None and tm_head is not False and not isinstance(tm_head, str):
+            raise ConfigError(
+                f"blocks.model_export.turbomace.head={tm_head!r} must be null, false, or a string."
+            )
+        for bool_k in ("filter_elements", "factor_symcon"):
+            if bool_k in tm_cfg and not isinstance(tm_cfg[bool_k], bool):
+                raise ConfigError(
+                    f"blocks.model_export.turbomace.{bool_k} must be a boolean."
+                )
+        tm_merge = tm_cfg.get("merge_symcon")
+        if tm_merge is not None and str(tm_merge).strip() not in ("exact", "fp64"):
+            raise ConfigError(
+                f"blocks.model_export.turbomace.merge_symcon={tm_merge!r} is invalid "
+                "(expected null, 'exact', or 'fp64')."
+            )
+        tm_extra = tm_cfg.get("extra_args", [])
+        if not isinstance(tm_extra, list) or any(not isinstance(a, str) for a in tm_extra):
+            raise ConfigError("blocks.model_export.turbomace.extra_args must be a list of strings.")
+        tm_bin = tm_cfg.get("export_bin", "turbomace-export")
+        if not isinstance(tm_bin, str) or not tm_bin.strip():
+            raise ConfigError(
+                "blocks.model_export.turbomace.export_bin must be a non-empty string."
+            )
 
     cv_fill_cfg = blocks.get("colvar_fill")
     if cv_fill_cfg:

@@ -217,8 +217,23 @@ python -m pip install -v -e "${SYMMETRIX_REPO}/symmetrix" \
     -c "${CONSTRAINTS_FILE}" \
     --extra-index-url "${TORCH_INDEX_URL}"
 
+# Clear residual CMake/Kokkos flags from Symmetrix build before subsequent pip installs
+unset CMAKE_ARGS CC CXX
+
 # ------------------------------------------------------------------------------
-# 8. FINAL SUMMARY
+# 8. TURBOMACE (CUDA 12 EXPORT RUNTIME)
+# ------------------------------------------------------------------------------
+# On CINECA Leonardo (CUDA 12.6) install with the `cuda12` extra.
+# Note: at runtime, SLURM scripts for model_export set LD_PRELOAD to the
+# libstdc++.so.6 shipped with gcc/12.2.0 to satisfy GLIBCXX_3.4.29.
+echo "------------------------------------------------------------------"
+echo "[INFO] Installing TurboMACE [export,cuda12] with PyTorch constraints..."
+python -m pip install "turbomace[export,cuda12]" \
+    -c "${CONSTRAINTS_FILE}" \
+    --extra-index-url "${TORCH_INDEX_URL}"
+
+# ------------------------------------------------------------------------------
+# 9. FINAL SUMMARY
 # ------------------------------------------------------------------------------
 MACE_COMMIT="$(git -C "${MACE_DIR}" rev-parse --short HEAD)"
 SYMM_COMMIT="$(git -C "${SYMMETRIX_REPO}" rev-parse --short HEAD)"
@@ -234,6 +249,8 @@ except Exception as e:
 ' 2>/dev/null || echo 'FAILED')"
 LEYLA_CMD="$(command -v leyla 2>/dev/null || echo 'NOT INSTALLED (standalone mode)')"
 SYMM_EXTRACT_CMD="$(command -v symmetrix_extract_mace 2>/dev/null || echo 'NOT FOUND')"
+TURBOMACE_EXPORT_CMD="$(command -v turbomace-export 2>/dev/null || echo 'NOT FOUND')"
+TURBOMACE_PY_INFO="$(python -c 'import turbomace; print(getattr(turbomace, "__version__", "installed"))' 2>/dev/null || echo 'FAILED')"
 
 echo ""
 echo "=================================================================="
@@ -245,8 +262,10 @@ echo "MACE Git Base + Patch   : ${MACE_COMMIT} + $(basename "${PATCH_FILE}")"
 echo "MACE Python Package     : ${MACE_PY_INFO}"
 echo "cuEquivariance Status   : ${CUEQ_INFO}"
 echo "Symmetrix Git Commit    : ${SYMM_COMMIT} (${SYMMETRIX_REPO})"
+echo "TurboMACE Python Pkg    : ${TURBOMACE_PY_INFO}"
 echo "LEYLA CLI               : ${LEYLA_CMD}"
 echo "symmetrix_extract_mace  : ${SYMM_EXTRACT_CMD}"
+echo "turbomace-export        : ${TURBOMACE_EXPORT_CMD}"
 echo "------------------------------------------------------------------"
 echo "Next step (verify on A100 GPU):"
 echo "  ENV_PATH=\"${ENV_DIR}\" sbatch ${SCRIPT_DIR}/verify_leyla_opt_env.slurm"

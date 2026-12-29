@@ -276,6 +276,275 @@ def export_symmetrix(
     }
 
 
+_ALLOWED_TURBOMACE_OPS = frozenset(
+    {
+        "embed",
+        "radial",
+        "zbl",
+        "conv",
+        "linear",
+        "elem_linear",
+        "symcon",
+        "add",
+        "edge_sum",
+        "node_div",
+        "act",
+        "energy",
+    }
+)
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
+def resolve_turbomace_head(cfg: dict[str, Any], tm_cfg: dict[str, Any] | None = None) -> str | None:
+    """Resolve TurboMACE head selection from turbomace config or mace_training multi-head settings."""
+    if tm_cfg is None:
+        tm_cfg = cfg.get("blocks", {}).get("model_export", {}).get("turbomace", {})
+
+    raw_head = tm_cfg.get("head")
+    if raw_head is False:
+        return None
+    if isinstance(raw_head, str):
+        cleaned = raw_head.strip()
+        return cleaned or None
+    if raw_head is not None:
+        raise ValueError(
+            f"blocks.model_export.turbomace.head={raw_head!r} must be null, false, or a string."
+        )
+
+    mt_cfg = cfg.get("blocks", {}).get("mace_training", {})
+    common_args = mt_cfg.get("common_args", {}) if isinstance(mt_cfg.get("common_args"), dict) else {}
+    mh_flag = (
+        mt_cfg.get("multiheads_finetuning")
+        if "multiheads_finetuning" in mt_cfg
+        else common_args.get("multiheads_finetuning", False)
+    )
+    if _is_truthy_flag(mh_flag):
+        inherited_head = mt_cfg.get("head") or common_args.get("head") or "Default"
+        return str(inherited_head).strip() or "Default"
+    return None
+
+
+def build_turbomace_command(
+    export_bin: str,
+    model_path: str | Path,
+    output_path: str | Path,
+    *,
+    head: str | None = None,
+    filter_elements: bool = True,
+    atomic_numbers: Sequence[int] | None = None,
+    merge_symcon: str | None = None,
+    factor_symcon: bool = False,
+    extra_args: Sequence[str] = (),
+) -> list[str]:
+    """Construct the fallback turbomace-export CLI invocation."""
+    cmd = [
+        str(export_bin),
+        to_posix_path(model_path),
+        "-o",
+        to_posix_path(output_path),
+    ]
+    if head:
+        cmd.extend(["--head", str(head)])
+    if filter_elements and atomic_numbers:
+        z_list = _validate_z_list(list(atomic_numbers), "atomic_numbers")
+        cmd.extend(["--elements", *(str(z) for z in z_list)])
+    if merge_symcon:
+        cmd.extend(["--merge-symcon", str(merge_symcon)])
+    if factor_symcon:
+        cmd.append("--factor-symcon")
+    for arg in extra_args:
+        arg_str = str(arg).strip()
+        if arg_str:
+            cmd.append(arg_str)
+    return cmd
+
+
+def export_turbomace_model(
+    model_path: str | Path,
+    output_path: str | Path,
+    *,
+    head: str | bool | None = None,
+    filter_elements: bool = True,
+    atomic_numbers: Sequence[int] | None = None,
+    merge_symcon: str | None = None,
+    factor_symcon: bool = False,
+    extra_args: Sequence[str] = (),
+    export_bin: str = "turbomace-export",
+) -> dict[str, Any]:
+    """Export a MACE .model checkpoint to TurboMACE (.tmace) using the Python API workaround."""
+    src_model = Path(model_path)
+    dst_path = Path(output_path)
+    if not src_model.exists():
+        raise FileNotFoundError(f"MACE model file not found for TurboMACE export: {src_model}")
+
+    if head is False or head is None:
+        head_str: str | None = None
+    else:
+        head_str = str(head).strip() or None
+
+    merge_mode = str(merge_symcon).strip() if merge_symcon is not None else None
+    if merge_mode is not None and merge_mode not in ("exact", "fp64"):
+        raise ValueError(
+            f"Unsupported merge_symcon={merge_mode!r} (expected None, 'exact', or 'fp64')."
+        )
+
+    elements: list[int] | None = None
+    if filter_elements:
+        if atomic_numbers:
+            elements = _validate_z_list(list(atomic_numbers), "atomic_numbers")
+        else:
+            log(
+                "[WARNING] [model_export/turbomace] filter_elements=true but atomic_numbers "
+                "could not be resolved; skipping element restriction.",
+                "WARNING",
+            )
+    else:
+        log("[INFO] [model_export/turbomace] filter_elements=false; keeping all model elements.")
+
+    clean_extra = [str(a).strip() for a in extra_args if str(a).strip()]
+    if clean_extra:
+        if head_str is not None and elements is not None:
+            raise ValueError(
+                "Cannot use turbomace.extra_args CLI fallback for multi-head export with "
+                "filter_elements=true because turbomace-export fails on mace_export.py "
+                "(prog.meta['heads'] stays multi-head). Clear turbomace.extra_args to use "
+                "the Python API workaround."
+            )
+        ensure_dir(dst_path.parent)
+        cmd = build_turbomace_command(
+            export_bin,
+            src_model,
+            dst_path,
+            head=head_str,
+            filter_elements=filter_elements,
+            atomic_numbers=elements,
+            merge_symcon=merge_mode,
+            factor_symcon=bool(factor_symcon),
+            extra_args=clean_extra,
+        )
+        log(f"[model_export] Running TurboMACE CLI fallback: {' '.join(cmd)}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"{export_bin} failed (returncode={proc.returncode}): {' '.join(cmd)}\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        if not dst_path.exists() or dst_path.stat().st_size == 0:
+            raise RuntimeError(
+                f"TurboMACE CLI reported success but output file is missing or empty: {dst_path}"
+            )
+        size_mb = dst_path.stat().st_size / (1024.0 * 1024.0)
+        return {
+            "format": "turbomace",
+            "output_file": to_posix_path(dst_path),
+            "produced_files": [to_posix_path(dst_path)],
+            "size_mb": round(size_mb, 4),
+            "status": "OK",
+            "detail": f"cli=True, cmd={' '.join(cmd)}",
+            "metadata": {
+                "head": head_str,
+                "elements": elements,
+                "ops": None,
+                "tensors": None,
+                "merge_symcon": merge_mode,
+                "factor_symcon": bool(factor_symcon),
+                "mode": "cli",
+            },
+        }
+
+    # Python API path (lazy imports keep worker importable without turbomace installed)
+    from turbomace.export.checkpoint import export_model_file
+
+    if head_str is not None:
+        prog = export_model_file(str(src_model), head=head_str)
+        if prog.meta.get("program_heads"):
+            raise RuntimeError(
+                f"TurboMACE export safety check failed for head='{head_str}': "
+                f"prog.meta['program_heads'] is non-empty ({prog.meta.get('program_heads')!r})."
+            )
+        if prog.meta.get("head") != head_str:
+            raise RuntimeError(
+                f"TurboMACE export safety check failed: expected prog.meta['head']=={head_str!r}, "
+                f"got {prog.meta.get('head')!r}."
+            )
+        extra_ops = sorted({op.op for op in prog.ops if op.op not in _ALLOWED_TURBOMACE_OPS})
+        if extra_ops:
+            log(
+                f"[WARNING] [model_export/turbomace] Unexpected ops in exported program "
+                f"for head='{head_str}': {extra_ops}",
+                "WARNING",
+            )
+        # Workaround for mace_export.py (lines 282/996): prog.meta["heads"] stays multi-head
+        # and blocks restrict_elements unless collapsed to the selected head.
+        prog.meta["heads"] = [prog.meta["head"]]
+    else:
+        prog = export_model_file(str(src_model))
+
+    # Apply optional optimizations in exact turbomace cli.py order
+    if merge_mode is not None:
+        from turbomace.export._symcon import merge_symcon as _tm_merge_symcon
+
+        prog = _tm_merge_symcon(prog, mode=merge_mode)
+    if factor_symcon:
+        from turbomace.export._moments import factor_symcon as _tm_factor_symcon
+
+        prog = _tm_factor_symcon(prog)
+
+    if elements is not None:
+        from turbomace.export._single_element import restrict_elements as _tm_restrict_elements
+
+        prog = _tm_restrict_elements(prog, elements)
+
+    ensure_dir(dst_path.parent)
+    prog.save(str(dst_path))
+
+    if not dst_path.exists() or dst_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"TurboMACE export did not produce a non-empty output file: {dst_path}"
+        )
+
+    n_ops = len(getattr(prog, "ops", ()))
+    n_tensors = len(getattr(prog, "tensors", ()))
+    out_elements = prog.meta.get("atomic_numbers")
+    size_mb = dst_path.stat().st_size / (1024.0 * 1024.0)
+
+    log(
+        f"[model_export/turbomace] Saved '{to_posix_path(dst_path)}' "
+        f"(head={head_str}, ops={n_ops}, tensors={n_tensors}, atomic_numbers={out_elements})"
+    )
+
+    return {
+        "format": "turbomace",
+        "output_file": to_posix_path(dst_path),
+        "produced_files": [to_posix_path(dst_path)],
+        "size_mb": round(size_mb, 4),
+        "status": "OK",
+        "detail": (
+            f"head={head_str}, ops={n_ops}, tensors={n_tensors}, "
+            f"elements={out_elements}, merge_symcon={merge_mode}, "
+            f"factor_symcon={bool(factor_symcon)}"
+        ),
+        "metadata": {
+            "head": head_str,
+            "elements": out_elements,
+            "ops": n_ops,
+            "tensors": n_tensors,
+            "merge_symcon": merge_mode,
+            "factor_symcon": bool(factor_symcon),
+            "mode": "python_api",
+        },
+    }
+
+
 def _format_summary(records: list[dict[str, Any]]) -> str:
     header = f"{'Label':<22} {'Format':<12} {'Status':<8} {'Size [MB]':>10}  {'Output':<42} {'Detail'}"
     sep = "-" * max(len(header), 110)
@@ -308,6 +577,7 @@ def run_worker_from_manifest(manifest_path: str | Path) -> dict[str, Any]:
     formats = [str(f) for f in manifest.get("formats", [])]
     lammps_cfg = manifest.get("lammps_pt", {})
     sym_cfg = manifest.get("symmetrix", {})
+    tm_cfg = manifest.get("turbomace", {})
     summary_name = str(manifest.get("summary_file", "model_export_summary.txt"))
 
     records: list[dict[str, Any]] = []
@@ -367,6 +637,44 @@ def run_worker_from_manifest(manifest_path: str | Path) -> dict[str, Any]:
                         "sanitized_label": safe_label,
                         "format": "symmetrix",
                         "output_file": "-",
+                        "produced_files": [],
+                        "size_mb": 0.0,
+                        "status": "FAILED",
+                        "detail": str(exc),
+                    }
+                )
+
+        if "turbomace" in formats:
+            tm_suffix = str(tm_cfg.get("output_suffix", ".tmace"))
+            out_tmace = work_dir / f"{safe_label}{tm_suffix}"
+            if "resolved_head" in tm_cfg:
+                tm_head = tm_cfg.get("resolved_head")
+            elif tm_cfg.get("head") is not None:
+                tm_head = tm_cfg.get("head")
+            else:
+                tm_head = head
+            try:
+                res = export_turbomace_model(
+                    model_path=model_path,
+                    output_path=out_tmace,
+                    head=tm_head,
+                    filter_elements=bool(tm_cfg.get("filter_elements", True)),
+                    atomic_numbers=tm_cfg.get("atomic_numbers"),
+                    merge_symcon=tm_cfg.get("merge_symcon"),
+                    factor_symcon=bool(tm_cfg.get("factor_symcon", False)),
+                    extra_args=tm_cfg.get("extra_args", []),
+                    export_bin=str(tm_cfg.get("export_bin", "turbomace-export")),
+                )
+                records.append({"label": label, "sanitized_label": safe_label, **res})
+            except Exception as exc:  # pylint: disable=broad-except
+                err_msg = f"[{label} / turbomace] {type(exc).__name__}: {exc}"
+                errors.append(err_msg)
+                records.append(
+                    {
+                        "label": label,
+                        "sanitized_label": safe_label,
+                        "format": "turbomace",
+                        "output_file": to_posix_path(out_tmace),
                         "produced_files": [],
                         "size_mb": 0.0,
                         "status": "FAILED",

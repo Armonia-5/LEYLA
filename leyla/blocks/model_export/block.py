@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from leyla.blocks.base import BaseBlock, BlockContext, BlockResult
-from leyla.blocks.model_export.worker import resolve_atomic_numbers, sanitize_label
+from leyla.blocks.model_export.worker import (
+    resolve_atomic_numbers,
+    resolve_turbomace_head,
+    sanitize_label,
+)
 from leyla.core.slurm import render_slurm_script, write_slurm_script
 from leyla.core.utils import ensure_dir, find_file, log, to_posix_path, write_text_lf
 
@@ -17,7 +21,10 @@ class ModelExportBlock(BaseBlock):
 
     name = "model_export"
     category = "main"
-    description = "Export MACE model(s) to LAMMPS TorchScript (.pt) and/or Symmetrix (.json)"
+    description = (
+        "Export MACE model(s) to LAMMPS TorchScript (.pt), Symmetrix (.json), "
+        "and/or TurboMACE (.tmace)"
+    )
     requires = ("selected_model",)
     produces = ("exported_models",)
     default_dirname = "08_MODEL_EXPORT"
@@ -134,10 +141,26 @@ class ModelExportBlock(BaseBlock):
         formats = [str(f).strip() for f in blk_cfg.get("formats", [])]
         lammps_cfg = dict(blk_cfg.get("lammps_pt", {}))
         sym_cfg = dict(blk_cfg.get("symmetrix", {}))
+        tm_cfg = dict(blk_cfg.get("turbomace", {}))
 
         if "symmetrix" in formats:
             atomic_numbers = resolve_atomic_numbers(ctx.config)
             sym_cfg["atomic_numbers"] = atomic_numbers
+
+        if "turbomace" in formats:
+            tm_cfg["resolved_head"] = resolve_turbomace_head(ctx.config, tm_cfg)
+            if tm_cfg.get("filter_elements", True):
+                try:
+                    tm_cfg["atomic_numbers"] = resolve_atomic_numbers(ctx.config)
+                except ValueError as exc:
+                    log(
+                        f"[WARNING] [model_export/turbomace] {exc} "
+                        "Skipping element filtering for TurboMACE export.",
+                        "WARNING",
+                    )
+                    tm_cfg["atomic_numbers"] = None
+            else:
+                tm_cfg["atomic_numbers"] = None
 
         models_manifest = self._resolve_models_list(ctx)
         manifest = {
@@ -146,6 +169,7 @@ class ModelExportBlock(BaseBlock):
             "models": models_manifest,
             "lammps_pt": lammps_cfg,
             "symmetrix": sym_cfg,
+            "turbomace": tm_cfg,
             "summary_file": str(blk_cfg.get("summary_file", "model_export_summary.txt")),
         }
         manifest_path = work_dir / "model_export_manifest.json"
@@ -155,11 +179,25 @@ class ModelExportBlock(BaseBlock):
         script_path = work_dir / script_name
         if not self.stage_custom_job_script_if_configured(ctx, slurm_cfg, script_path):
             python_bin = slurm_cfg["python_bin"]
-            body = (
+            body_lines: list[str] = []
+            if "turbomace" in formats:
+                body_lines.extend(
+                    [
+                        "# Ensure libstdc++.so.6 from the loaded GCC satisfies GLIBCXX_3.4.29 for TurboMACE on Leonardo",
+                        "if command -v g++ >/dev/null 2>&1; then",
+                        '    _LEYLA_LIBSTDCPP="$(g++ -print-file-name=libstdc++.so.6)"',
+                        '    if [ -f "$_LEYLA_LIBSTDCPP" ]; then',
+                        '        export LD_PRELOAD="${_LEYLA_LIBSTDCPP}${LD_PRELOAD:+:$LD_PRELOAD}"',
+                        "    fi",
+                        "fi",
+                        "",
+                    ]
+                )
+            body_lines.append(
                 f"{python_bin} -m leyla.blocks.model_export.worker "
                 f"--manifest {to_posix_path(manifest_path)}"
             )
-            script_content = render_slurm_script(slurm_cfg, body)
+            script_content = render_slurm_script(slurm_cfg, "\n".join(body_lines))
             write_slurm_script(script_path, script_content)
 
         job_id = ctx.slurm_runner.submit_job(script_name, work_dir, dry_run=ctx.dry_run)

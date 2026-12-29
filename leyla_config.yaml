@@ -347,7 +347,7 @@ blocks:
   # BLOCK 8: MODEL EXPORT (LAMMPS .pt & SYMMETRIX) (Spec 6)
   model_export:
     dirname: "08_MODEL_EXPORT"
-    formats: ["lammps_pt", "symmetrix"]  # One or both: "lammps_pt", "symmetrix"
+    formats: ["lammps_pt", "symmetrix"]  # Any subset of: "lammps_pt", "symmetrix", "turbomace"
     models:
       - path: "auto"              # "auto" inherits the winning .model from MODEL/ (model_selection)
         label: "best_model"       # Clean prefix for exported files
@@ -360,6 +360,14 @@ blocks:
       executable: "symmetrix_extract_mace"
       atomic_numbers: "auto"      # "auto" reads mace_training.common_args.atomic_numbers or system.xyz_elements
       extra_args: []              # Optional extra CLI flags
+    turbomace:
+      output_suffix: ".tmace"     # Output file name: <label><output_suffix>
+      head: null                  # null auto-inherits mace_training head when multiheads_finetuning is active; "" or false disables head selection
+      filter_elements: true       # Restrict foundation models (89 elements) to resolved atomic_numbers (works on single-head & multi-head via Python API)
+      merge_symcon: null          # Optional optimization: null | "exact" | "fp64"
+      factor_symcon: false        # Optional optimization: factor symmetric contractions
+      extra_args: []              # Optional CLI fallback flags (only for single-head or without filter_elements)
+      export_bin: "turbomace-export"
     slurm:
       profile: "gpu_boost"
       gres: "gpu:1"

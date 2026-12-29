@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+import importlib.util
 from pathlib import Path
 import re
+import shutil
+import sys
 from typing import Any
 
 import yaml
@@ -545,7 +548,7 @@ def run_preflight_checks(
         me_cfg = blocks_cfg["model_export"]
         me_dir = r_dir / me_cfg.get("dirname", "08_MODEL_EXPORT")
         formats = [str(f).strip() for f in me_cfg.get("formats", [])]
-        valid_formats = {"lammps_pt", "symmetrix"}
+        valid_formats = {"lammps_pt", "symmetrix", "turbomace"}
         if not formats or any(f not in valid_formats for f in formats):
             issues.append(
                 CheckIssue(
@@ -554,7 +557,7 @@ def run_preflight_checks(
                     block="model_export",
                     message=(
                         f"blocks.model_export.formats={formats!r} must be non-empty "
-                        "and contain only 'lammps_pt' and/or 'symmetrix'."
+                        "and contain only 'lammps_pt', 'symmetrix', and/or 'turbomace'."
                     ),
                 )
             )
@@ -585,6 +588,37 @@ def run_preflight_checks(
                         category="chemistry",
                         block="model_export",
                         message=str(exc),
+                    )
+                )
+
+        if "turbomace" in formats:
+            tm_cfg = me_cfg.get("turbomace", {})
+            export_bin = str(tm_cfg.get("export_bin", "turbomace-export")).strip()
+            raw_py = str(cfg.get("cluster", {}).get("python_bin", "auto")).strip()
+            py_bin = sys.executable if raw_py.lower() == "auto" else raw_py
+
+            tm_available = False
+            try:
+                if Path(py_bin).resolve() == Path(sys.executable).resolve():
+                    tm_available = importlib.util.find_spec("turbomace") is not None
+            except OSError:
+                pass
+            if not tm_available and export_bin:
+                bin_candidate = Path(py_bin).parent / export_bin
+                if bin_candidate.is_file() or Path(export_bin).is_file() or shutil.which(export_bin):
+                    tm_available = True
+
+            if not tm_available:
+                issues.append(
+                    CheckIssue(
+                        severity="WARNING",
+                        category="environment",
+                        block="model_export",
+                        message=(
+                            f"TurboMACE export requested, but neither Python package 'turbomace' "
+                            f"nor executable '{export_bin}' was found for python_bin='{py_bin}'. "
+                            "Install via 'pip install \"turbomace[export,cuda12]\"'."
+                        ),
                     )
                 )
 

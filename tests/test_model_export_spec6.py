@@ -14,8 +14,11 @@ import yaml
 
 from leyla.blocks.model_export.worker import (
     build_symmetrix_command,
+    build_turbomace_command,
     export_lammps_pt,
+    export_turbomace_model,
     resolve_atomic_numbers,
+    resolve_turbomace_head,
     run_worker_from_manifest,
 )
 from leyla.cli import main as cli_main
@@ -496,3 +499,371 @@ def test_model_export_dry_run_renders_manifest_and_slurm_script(
     assert "#SBATCH --qos=boost_qos_dbg" in sh_text
     assert "#SBATCH --gres=gpu:1" in sh_text
     assert "-m leyla.blocks.model_export.worker --manifest" in sh_text
+    assert "LD_PRELOAD" not in sh_text
+
+
+def _install_fake_turbomace(monkeypatch: pytest.MonkeyPatch, state: dict) -> None:
+    class _FakeOp:
+        def __init__(self, op: str) -> None:
+            self.op = op
+
+    class _FakeProg:
+        def __init__(self, meta: dict, ops: list[_FakeOp], tensors: list[str]) -> None:
+            self.meta = dict(meta)
+            self.ops = list(ops)
+            self.tensors = list(tensors)
+
+        def save(self, path: str) -> None:
+            state["calls"].append(("save", path, list(self.meta.get("heads", []))))
+            Path(path).write_bytes(b"FAKE_TMACE_BINARY" * 16)
+
+    def _fake_export_model_file(path: str, head: str | None = None):
+        state["calls"].append(("export_model_file", path, head))
+        if head is not None:
+            meta = {
+                "head": state.get("meta_head", head),
+                "heads": list(state.get("initial_heads", ["pt_head", head])),
+                "program_heads": state.get("program_heads"),
+                "atomic_numbers": [1, 6, 8, 13, 14, 26, 29],
+            }
+        else:
+            meta = {
+                "head": None,
+                "heads": ["Default"],
+                "program_heads": None,
+                "atomic_numbers": [1, 6, 8, 13, 14, 26, 29],
+            }
+        op_names = state.get("ops", ["embed", "conv", "symcon", "energy"])
+        return _FakeProg(meta=meta, ops=[_FakeOp(n) for n in op_names], tensors=["w0", "w1", "w2"])
+
+    def _fake_merge_symcon(prog, mode="exact"):
+        state["calls"].append(("merge_symcon", mode, list(prog.meta.get("heads", []))))
+        return prog
+
+    def _fake_factor_symcon(prog):
+        state["calls"].append(("factor_symcon", list(prog.meta.get("heads", []))))
+        return prog
+
+    def _fake_restrict_elements(prog, elements):
+        state["calls"].append(("restrict_elements", list(elements), list(prog.meta.get("heads", []))))
+        if len(prog.meta.get("heads", [])) > 1:
+            raise RuntimeError("mace_export.py bug: heads is still multi-head!")
+        prog.meta["atomic_numbers"] = list(elements)
+        return prog
+
+    tm_pkg = types.ModuleType("turbomace")
+    tm_export = types.ModuleType("turbomace.export")
+    tm_ckpt = types.ModuleType("turbomace.export.checkpoint")
+    tm_symcon = types.ModuleType("turbomace.export._symcon")
+    tm_moments = types.ModuleType("turbomace.export._moments")
+    tm_single = types.ModuleType("turbomace.export._single_element")
+
+    tm_ckpt.export_model_file = _fake_export_model_file  # type: ignore[attr-defined]
+    tm_symcon.merge_symcon = _fake_merge_symcon  # type: ignore[attr-defined]
+    tm_moments.factor_symcon = _fake_factor_symcon  # type: ignore[attr-defined]
+    tm_single.restrict_elements = _fake_restrict_elements  # type: ignore[attr-defined]
+
+    tm_export.checkpoint = tm_ckpt  # type: ignore[attr-defined]
+    tm_export._symcon = tm_symcon  # type: ignore[attr-defined]
+    tm_export._moments = tm_moments  # type: ignore[attr-defined]
+    tm_export._single_element = tm_single  # type: ignore[attr-defined]
+    tm_pkg.export = tm_export  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in {
+        "turbomace": tm_pkg,
+        "turbomace.export": tm_export,
+        "turbomace.export.checkpoint": tm_ckpt,
+        "turbomace.export._symcon": tm_symcon,
+        "turbomace.export._moments": tm_moments,
+        "turbomace.export._single_element": tm_single,
+    }.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+
+def test_turbomace_multihead_workaround_checks_and_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model_file = tmp_path / "ft_mh.model"
+    model_file.write_bytes(b"MODEL")
+
+    # 1) Happy path: workaround collapses prog.meta["heads"] -> ["Default"],
+    #    runs merge_symcon -> factor_symcon -> restrict_elements -> save in exact order
+    state: dict = {"calls": [], "ops": ["embed", "conv", "symcon", "energy"]}
+    _install_fake_turbomace(monkeypatch, state)
+    out_mh = tmp_path / "out" / "ft_mh.tmace"
+    res = export_turbomace_model(
+        model_file,
+        out_mh,
+        head="Default",
+        filter_elements=True,
+        atomic_numbers=[1, 6, 8, 13, 14],
+        merge_symcon="exact",
+        factor_symcon=True,
+    )
+    assert res["status"] == "OK"
+    assert out_mh.exists() and out_mh.stat().st_size > 0
+    assert [c[0] for c in state["calls"]] == [
+        "export_model_file",
+        "merge_symcon",
+        "factor_symcon",
+        "restrict_elements",
+        "save",
+    ]
+    # Workaround applied BEFORE merge_symcon/factor_symcon/restrict_elements
+    assert state["calls"][1][2] == ["Default"]
+    assert state["calls"][2][1] == ["Default"]
+    assert state["calls"][3][2] == ["Default"]
+    assert res["metadata"]["elements"] == [1, 6, 8, 13, 14]
+    assert res["metadata"]["ops"] == 4
+    assert res["metadata"]["tensors"] == 3
+    assert res["metadata"]["merge_symcon"] == "exact"
+    assert res["metadata"]["factor_symcon"] is True
+
+    # 2) Unexpected op emits WARNING without aborting
+    state["calls"].clear()
+    state["ops"] = ["embed", "custom_mystery_op", "energy"]
+    export_turbomace_model(
+        model_file,
+        tmp_path / "out" / "warn_ops.tmace",
+        head="Default",
+        filter_elements=False,
+    )
+    out_txt = capsys.readouterr().out
+    assert "WARNING" in out_txt and "custom_mystery_op" in out_txt
+    state["ops"] = ["embed", "conv", "symcon", "energy"]
+
+    # 3) Safety check: non-empty program_heads raises RuntimeError
+    state["program_heads"] = ["pt_head", "Default"]
+    with pytest.raises(RuntimeError, match="program_heads"):
+        export_turbomace_model(model_file, tmp_path / "out" / "bad1.tmace", head="Default")
+    state["program_heads"] = None
+
+    # 4) Safety check: mismatched prog.meta["head"] raises RuntimeError
+    state["meta_head"] = "pt_head"
+    with pytest.raises(RuntimeError, match="expected prog.meta"):
+        export_turbomace_model(model_file, tmp_path / "out" / "bad2.tmace", head="Default")
+    state.pop("meta_head", None)
+
+    # 5) extra_args + multi-head + filter_elements raises clear ValueError
+    with pytest.raises(ValueError, match="Cannot use turbomace.extra_args"):
+        export_turbomace_model(
+            model_file,
+            tmp_path / "out" / "bad3.tmace",
+            head="Default",
+            filter_elements=True,
+            atomic_numbers=[8, 14],
+            extra_args=["--fp32"],
+        )
+
+
+def test_turbomace_single_head_resolution_and_cli_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_file = tmp_path / "foundation.model"
+    model_file.write_bytes(b"FOUNDATION")
+
+    # Head resolution rules
+    cfg_mh = {"blocks": {"mace_training": {"common_args": {"multiheads_finetuning": "True"}}}}
+    assert resolve_turbomace_head(cfg_mh, {"head": None}) == "Default"
+    assert resolve_turbomace_head(cfg_mh, {"head": ""}) is None
+    assert resolve_turbomace_head(cfg_mh, {"head": False}) is None
+    assert resolve_turbomace_head(cfg_mh, {"head": "custom_head"}) == "custom_head"
+    cfg_sh = {"blocks": {"mace_training": {"common_args": {"multiheads_finetuning": "False"}}}}
+    assert resolve_turbomace_head(cfg_sh, {"head": None}) is None
+
+    # Single-head Python API with and without filter_elements
+    state: dict = {"calls": []}
+    _install_fake_turbomace(monkeypatch, state)
+    res_filt = export_turbomace_model(
+        model_file,
+        tmp_path / "sh_filt.tmace",
+        head=None,
+        filter_elements=True,
+        atomic_numbers=[8, 14],
+    )
+    assert res_filt["metadata"]["elements"] == [8, 14]
+    assert [c[0] for c in state["calls"]] == ["export_model_file", "restrict_elements", "save"]
+    assert state["calls"][0][2] is None
+
+    state["calls"].clear()
+    res_nofilt = export_turbomace_model(
+        model_file,
+        tmp_path / "sh_all.tmace",
+        head=None,
+        filter_elements=False,
+        atomic_numbers=[8, 14],
+    )
+    assert [c[0] for c in state["calls"]] == ["export_model_file", "save"]
+    assert res_nofilt["metadata"]["elements"] == [1, 6, 8, 13, 14, 26, 29]
+
+    # Single-head CLI fallback when extra_args is set
+    cmd = build_turbomace_command(
+        "turbomace-export",
+        model_file,
+        tmp_path / "sh_cli.tmace",
+        filter_elements=True,
+        atomic_numbers=[8, 14],
+        merge_symcon="fp64",
+        factor_symcon=True,
+        extra_args=["--fp32"],
+    )
+    assert "--elements" in cmd and "--merge-symcon" in cmd and "--factor-symcon" in cmd
+    assert "--fp32" in cmd
+
+    def _fake_cli_run(c, capture_output=True, text=True, check=False):
+        out_p = Path(c[c.index("-o") + 1])
+        out_p.write_bytes(b"CLI_TMACE")
+        return subprocess.CompletedProcess(c, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("leyla.blocks.model_export.worker.subprocess.run", _fake_cli_run)
+    res_cli = export_turbomace_model(
+        model_file,
+        tmp_path / "sh_cli.tmace",
+        head=None,
+        filter_elements=True,
+        atomic_numbers=[8, 14],
+        extra_args=["--fp32"],
+    )
+    assert res_cli["status"] == "OK"
+    assert res_cli["metadata"]["mode"] == "cli"
+
+
+def test_turbomace_config_check_dry_run_ld_preload_and_three_format_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) Config validation accepts turbomace and rejects invalid merge_symcon / head=True
+    ok_cfg = normalize_config({"blocks": {"model_export": {"formats": ["turbomace"]}}})
+    validate_config(ok_cfg)
+    with pytest.raises(ConfigError, match="merge_symcon"):
+        validate_config(
+            normalize_config(
+                {
+                    "blocks": {
+                        "model_export": {
+                            "formats": ["turbomace"],
+                            "turbomace": {"merge_symcon": "invalid_mode"},
+                        }
+                    }
+                }
+            )
+        )
+    with pytest.raises(ConfigError, match="turbomace.head"):
+        validate_config(
+            normalize_config(
+                {
+                    "blocks": {
+                        "model_export": {
+                            "formats": ["turbomace"],
+                            "turbomace": {"head": True},
+                        }
+                    }
+                }
+            )
+        )
+
+    # 2) leyla check warns when turbomace is unavailable, passes cleanly when export_bin exists in python_bin dir
+    model_dir = tmp_path / "MODEL"
+    model_dir.mkdir(parents=True)
+    model_path = model_dir / "best.model"
+    model_path.write_bytes(b"MODEL")
+
+    cfg_path = tmp_path / "tmace_cfg.yaml"
+    base_cfg = {
+        "system": {"xyz_elements": ["Si", "O", "H"]},
+        "cluster": {"nvrtc_cache_dir": "/scratch/cache"},
+        "blocks": {
+            "mace_training": {
+                "common_args": {
+                    "multiheads_finetuning": "True",
+                    "atomic_numbers": "[1, 8, 14]",
+                }
+            },
+            "model_export": {
+                "formats": ["lammps_pt", "symmetrix", "turbomace"],
+                "models": [{"path": "MODEL/best.model", "label": "best", "head": "Default"}],
+                "turbomace": {
+                    "output_suffix": ".tmace",
+                    "head": None,
+                    "filter_elements": True,
+                    "merge_symcon": "exact",
+                    "factor_symcon": True,
+                },
+            },
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding="utf-8", newline="\n")
+
+    fake_bin_dir = tmp_path / "fake_venv" / "bin"
+    fake_bin_dir.mkdir(parents=True)
+    fake_py = fake_bin_dir / "python"
+    fake_py.write_text("", encoding="utf-8")
+    base_cfg["cluster"]["python_bin"] = fake_py.as_posix()
+    cfg_path.write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding="utf-8", newline="\n")
+
+    monkeypatch.setattr("leyla.core.checker.shutil.which", lambda _name: None)
+    rep_warn = run_preflight_checks(config_path=cfg_path, root_dir=tmp_path, block_names=["model_export"])
+    assert any("turbomace" in w.message.lower() for w in rep_warn.warnings)
+
+    (fake_bin_dir / "turbomace-export").write_text("", encoding="utf-8")
+    rep_ok = run_preflight_checks(config_path=cfg_path, root_dir=tmp_path, block_names=["model_export"])
+    assert not any("turbomace" in w.message.lower() for w in rep_ok.warnings)
+
+    # 3) Dry-run injects LD_PRELOAD in SLURM script and writes 3-format manifest
+    monkeypatch.setattr(
+        "leyla.core.slurm.subprocess.run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("sbatch must not run in dry-run")),
+    )
+    rc = cli_main(
+        [
+            "run",
+            "--blocks",
+            "model_export",
+            "--config",
+            str(cfg_path),
+            "--root",
+            str(tmp_path),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out_dir = tmp_path / "08_MODEL_EXPORT"
+    sh_text = (out_dir / "model_export_myjob.sh").read_text(encoding="utf-8")
+    assert "LD_PRELOAD" in sh_text
+    assert "_LEYLA_LIBSTDCPP=" in sh_text
+    assert "libstdc++.so.6" in sh_text
+
+    manifest_path = out_dir / "model_export_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["formats"] == ["lammps_pt", "symmetrix", "turbomace"]
+    assert manifest["turbomace"]["resolved_head"] == "Default"
+    assert manifest["turbomace"]["atomic_numbers"] == [1, 8, 14]
+
+    # 4) Worker executes all 3 formats (lammps_pt + symmetrix + turbomace) into results & summary
+    torch_state: dict = {
+        "heads": ["pt_head", "Default"],
+        "has_cueq": False,
+        "cuda_available": False,
+        "cueq_conversions": 0,
+        "lammps_kwargs": [],
+        "compiled": [],
+        "saved_paths": [],
+        "reloaded": [],
+    }
+    _install_fake_torch_stack(monkeypatch, torch_state)
+    tm_state: dict = {"calls": []}
+    _install_fake_turbomace(monkeypatch, tm_state)
+
+    def _fake_sym(cmd, cwd=None, capture_output=True, text=True, check=False):
+        (Path(cwd) / "best.json").write_text("{}\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("leyla.blocks.model_export.worker.subprocess.run", _fake_sym)
+    worker_out = run_worker_from_manifest(manifest_path)
+
+    fmts = [rec["format"] for rec in worker_out["exports"]]
+    assert fmts == ["lammps_pt", "symmetrix", "turbomace"]
+    assert all(rec["status"] == "OK" for rec in worker_out["exports"])
+    assert (out_dir / "best.tmace").exists()
+    summary_text = Path(worker_out["summary_file"]).read_text(encoding="utf-8")
+    assert "turbomace" in summary_text
+    assert "best.tmace" in summary_text
