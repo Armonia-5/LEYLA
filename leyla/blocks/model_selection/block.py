@@ -11,8 +11,10 @@ from typing import Any
 from leyla.blocks.base import BaseBlock, BlockContext, BlockResult
 from leyla.core.utils import ensure_dir, log, stage_file, write_text_lf
 
+FALLBACK_LOG_FILENAME = "mace_training.log"
+
 _VALID_DEFAULT_PATTERN = re.compile(
-    r"\|\s*valid_Default\s*\|\s*([\d\.]+)\s*\|\s*([\d\.]+)\s*\|"
+    r"\|\s*valid_Default\s*\|\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\|\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\|"
 )
 
 
@@ -37,35 +39,87 @@ def evaluate_and_select_model(
     """Evaluate all seed logs, rank by normalized relative RMSE mean, and export winning .model."""
     ensure_dir(model_dir)
     results: list[dict[str, Any]] = []
+    skipped_seeds: list[dict[str, Any]] = []
 
     for run in runs:
-        run_dir = training_dir / f"run_seed_{run['seed']}"
-        log_file = run_dir / log_filename
-        if not log_file.exists():
-            if dry_run:
+        seed = run["seed"]
+        run_dir = training_dir / f"run_seed_{seed}"
+        primary_log = run_dir / log_filename
+        fallback_log = run_dir / FALLBACK_LOG_FILENAME
+
+        parsed_metrics: tuple[float, float] | None = None
+        source_log_name: str | None = None
+        primary_reason = ""
+
+        if primary_log.exists():
+            content = primary_log.read_text(encoding="utf-8", errors="replace")
+            try:
+                parsed_metrics = parse_valid_default_metrics(content)
+                source_log_name = log_filename
+            except ValueError:
+                primary_reason = f"no valid Error-table in '{log_filename}'"
+        else:
+            primary_reason = f"missing '{log_filename}'"
+
+        if parsed_metrics is None and fallback_log != primary_log and fallback_log.exists():
+            fb_content = fallback_log.read_text(encoding="utf-8", errors="replace")
+            try:
+                parsed_metrics = parse_valid_default_metrics(fb_content)
+                source_log_name = FALLBACK_LOG_FILENAME
                 log(
-                    f"[DRY-RUN] [WARNING] Training log '{log_file}' not present yet; "
-                    "skipping metric calculation.",
+                    f"[WARNING] Seed {seed}: {primary_reason}; "
+                    f"metrics loaded via fallback from '{FALLBACK_LOG_FILENAME}'.",
                     "WARNING",
                 )
-                return None
-            raise FileNotFoundError(f"Output log file not found: {log_file}")
+            except ValueError:
+                pass
 
-        content = log_file.read_text(encoding="utf-8")
-        try:
-            rmse_e, rmse_f = parse_valid_default_metrics(content)
-        except ValueError as exc:
-            raise ValueError(f"{exc} (file: {log_file})") from exc
+        if parsed_metrics is None:
+            log(
+                f"[WARNING] Seed {seed}: skipped because no valid 'valid_Default' Error-table "
+                f"was found in '{primary_log}'"
+                + (
+                    f" or fallback '{fallback_log}'."
+                    if fallback_log != primary_log
+                    else "."
+                ),
+                "WARNING",
+            )
+            skipped_seeds.append(
+                {
+                    "run_id": run["id"],
+                    "name": run["name"],
+                    "seed": seed,
+                    "dir": run_dir,
+                    "reason": primary_reason or "no valid Error-table found",
+                }
+            )
+            continue
 
+        rmse_e, rmse_f = parsed_metrics
         results.append(
             {
                 "run_id": run["id"],
                 "name": run["name"],
-                "seed": run["seed"],
+                "seed": seed,
                 "dir": run_dir,
                 "rmse_e": rmse_e,
                 "rmse_f": rmse_f,
+                "source_log": source_log_name,
             }
+        )
+
+    if not results:
+        if dry_run:
+            log(
+                "[DRY-RUN] [WARNING] No seed training logs with valid 'valid_Default' "
+                "Error-table present yet; skipping metric calculation.",
+                "WARNING",
+            )
+            return None
+        raise ValueError(
+            f"Zero valid seeds found in '{training_dir}': no 'valid_Default' Error-table "
+            f"available in '{log_filename}' or fallback '{FALLBACK_LOG_FILENAME}'."
         )
 
     max_rmse_e = max(r["rmse_e"] for r in results)
@@ -83,7 +137,7 @@ def evaluate_and_select_model(
 
     if dry_run:
         log(f"[DRY-RUN] Would copy winning .model from {winner['dir']} to {model_dir}")
-        return {"winner": winner, "results": results}
+        return {"winner": winner, "results": results, "skipped_seeds": skipped_seeds}
 
     model_copied = False
     for fname in sorted(os.listdir(winner["dir"])):
@@ -115,11 +169,23 @@ def evaluate_and_select_model(
             f"{r['perc_e']:<12.2f}{r['perc_f']:<12.2f}{r['mean_perc']:<12.2f}{flag}"
         )
 
+    if skipped_seeds:
+        summary_lines.append("")
+        summary_lines.append(
+            "Skipped seeds (missing valid Error-table): "
+            + ", ".join(str(s["seed"]) for s in skipped_seeds)
+        )
+
     summary_path = model_dir / summary_filename
     write_text_lf(summary_path, "\n".join(summary_lines) + "\n")
     log(f"Summary report saved in: {summary_path}")
 
-    return {"winner": winner, "results": results, "summary_path": summary_path}
+    return {
+        "winner": winner,
+        "results": results,
+        "skipped_seeds": skipped_seeds,
+        "summary_path": summary_path,
+    }
 
 
 class ModelSelectionBlock(BaseBlock):
@@ -157,11 +223,19 @@ class ModelSelectionBlock(BaseBlock):
 
         log_filename = self._resolve_log_filename(ctx)
         runs = ctx.config.get("blocks", {}).get("mace_training", {}).get("runs", [])
+        if not runs:
+            return []
+
+        found_any = False
         for run in runs:
-            log_path = training_dir / f"run_seed_{run['seed']}" / log_filename
-            if not log_path.exists():
-                missing.append(log_path)
-        return missing
+            run_dir = training_dir / f"run_seed_{run['seed']}"
+            primary_log = run_dir / log_filename
+            fallback_log = run_dir / FALLBACK_LOG_FILENAME
+            if primary_log.exists() or fallback_log.exists():
+                found_any = True
+            else:
+                missing.append(primary_log)
+        return [] if found_any else missing
 
     def run(self, ctx: BlockContext) -> BlockResult:
         log("=== STARTING STEP 7: METRICS EVALUATION AND MODEL SELECTION ===")

@@ -255,3 +255,92 @@ def test_model_selection_log_file_auto_inherits_mace_training_output(
     # Explicit override still takes precedence over mace_training.slurm.output
     loaded["blocks"]["model_selection"]["log_file"] = "custom_explicit.out"
     assert block._resolve_log_filename(ctx) == "custom_explicit.out"
+
+
+def test_model_selection_mace_0318_table_fallback_and_crashed_seeds(
+    tmp_path: Path, make_v2_config, capsys: pytest.CaptureFixture[str]
+):
+    real_mace_table = (
+        "+---------------+---------------------+------------------+-------------------+---------------------------------------+\n"
+        "|  config_type  | RMSE E / meV / atom | RMSE F / meV / A | relative F RMSE % | RMSE Stress (Virials) / meV / A (A^3) |\n"
+        "+---------------+---------------------+------------------+-------------------+---------------------------------------+\n"
+        "| train_Default |            1.3      |         18.6     |          1.48     |                  None                 |\n"
+        "| valid_Default |            1.2      |         57.0     |          4.72     |                  None                 |\n"
+        "+---------------+---------------------+------------------+-------------------+---------------------------------------+\n"
+    )
+    assert parse_valid_default_metrics(real_mace_table) == (1.2, 57.0)
+
+    runs = [
+        {"id": 1, "name": "seed_a", "seed": 101},
+        {"id": 2, "name": "seed_b", "seed": 202},
+        {"id": 3, "name": "seed_c", "seed": 303},
+        {"id": 4, "name": "seed_d", "seed": 404},
+    ]
+    cfg_path, _ = make_v2_config(
+        runs=runs,
+        mace_extra={"slurm": {"profile": "gpu_boost", "output": "lammps.out", "error": "lammps.err"}},
+        model_sel_extra={"log_file": "auto"},
+    )
+    loaded = load_config(cfg_path)
+    train_dir = tmp_path / "06_MACE_TRAINING"
+    model_dir = tmp_path / "MODEL"
+
+    # Seed 101: valid primary lammps.out (worse than fallback seed 202)
+    d1 = train_dir / "run_seed_101"
+    d1.mkdir(parents=True)
+    (d1 / "lammps.out").write_text(
+        real_mace_table.replace("1.2      |         57.0", "2.0      |         60.0"),
+        encoding="utf-8",
+    )
+    (d1 / "seed_a.model").write_text("model_a", encoding="utf-8")
+
+    # Seed 202: truncated/crashed Phase 2 lammps.out -> automatic fallback to mace_training.log (WINNER)
+    d2 = train_dir / "run_seed_202"
+    d2.mkdir(parents=True)
+    (d2 / "lammps.out").write_text("Starting final phase...\nSegmentation fault\n", encoding="utf-8")
+    (d2 / "mace_training.log").write_text(real_mace_table, encoding="utf-8")
+    (d2 / "seed_b.model").write_text("winner_from_fallback", encoding="utf-8")
+
+    # Seed 303: crashed seed with NO valid Error-table in either file
+    d3 = train_dir / "run_seed_303"
+    d3.mkdir(parents=True)
+    (d3 / "lammps.out").write_text("Segmentation fault\n", encoding="utf-8")
+    (d3 / "mace_training.log").write_text("Epoch 0 started...\n", encoding="utf-8")
+
+    # Seed 404: missing folder completely
+
+    ctx = BlockContext(
+        config=loaded,
+        root_dir=tmp_path,
+        work_dir=model_dir,
+        config_path=cfg_path,
+        src_dir=tmp_path,
+    )
+    block = ModelSelectionBlock()
+    assert block.check_upstream_inputs(ctx) == []
+    res = block.run(ctx)
+    out = capsys.readouterr().out
+
+    assert "fallback" in out.lower() and "mace_training.log" in out
+    assert "303" in out and "404" in out
+    assert res.metadata["winner"]["seed"] == 202
+    assert res.metadata["winner"]["source_log"] == "mace_training.log"
+    assert [s["seed"] for s in res.metadata["skipped_seeds"]] == [303, 404]
+    assert (model_dir / "seed_b.model").read_text(encoding="utf-8") == "winner_from_fallback"
+    assert not (model_dir / "seed_a.model").exists()
+
+    summary = (model_dir / "model_selection_summary.txt").read_text(encoding="utf-8")
+    assert "202" in summary and "<-- BEST" in summary
+    assert "303" in summary and "404" in summary
+
+    # Zero valid seeds raises explicit ValueError in live mode
+    empty_train_dir = tmp_path / "EMPTY_TRAINING"
+    (empty_train_dir / "run_seed_999").mkdir(parents=True)
+    (empty_train_dir / "run_seed_999" / "lammps.out").write_text("crashed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Zero valid seeds found"):
+        evaluate_and_select_model(
+            runs=[{"id": 1, "name": "bad", "seed": 999}],
+            training_dir=empty_train_dir,
+            model_dir=tmp_path / "EMPTY_MODEL",
+            dry_run=False,
+        )
