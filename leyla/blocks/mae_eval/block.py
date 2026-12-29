@@ -351,4 +351,5 @@ class MaeEvalBlock(BaseBlock):
                 "models": [m["sanitized_label"] for m in models_manifest],
                 "sample_meta": sample_meta,
             },
+            jobs_completed=not ctx.dry_run,
         )

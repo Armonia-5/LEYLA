@@ -338,10 +338,45 @@ def test_parallel_submission_idempotency_and_afterok_dependency(
     assert results[0].metadata["skipped_completed_chunks"] == ["chunk_000"]
     assert (ref_dir / "chunk_000" / "sentinel.keep").read_text(encoding="utf-8") == "untouched"
 
-    # Orchestrator propagated --dependency=afterok:101:102 to cp2k_to_ase (103)
+    # In LIVE mode, cp2k_reftraj already awaited chunk completion via wait_for_jobs()
+    # (jobs_completed=True), so orchestrator MUST NOT pass stale --dependency=afterok:...
     conv_sub = submitted_log[-1]
     assert conv_sub["work_dir"] == "05_XYZ_TO_ASE"
-    assert conv_sub["dependency"] == "afterok:101:102"
+    assert results[0].jobs_completed is True
+    assert conv_sub["dependency"] is None
+
+    # In --dry-run mode, synthetic DRYRUN dependencies remain visible for DAG preview
+    dry_log: list[dict[str, str | None]] = []
+
+    class _DryRecordingRunner(SlurmRunner):
+        def submit_job(
+            self, job_file, work_dir, dry_run: bool = False, dependency: str | None = None
+        ) -> str:
+            jid = f"DRYRUN:{Path(work_dir).name}/{Path(job_file).name}"
+            dry_log.append(
+                {
+                    "job_id": jid,
+                    "script": Path(job_file).name,
+                    "work_dir": Path(work_dir).name,
+                    "dependency": dependency,
+                }
+            )
+            return jid
+
+    orch_dry = PipelineOrchestrator(
+        get_default_registry(),
+        loaded,
+        tmp_path,
+        cfg_path,
+        dry_run=True,
+        slurm_runner=_DryRecordingRunner(),
+    )
+    dry_results = orch_dry.run(["cp2k_reftraj", "cp2k_to_ase"])
+    assert dry_results[0].jobs_completed is False
+    assert dry_log[-1]["work_dir"] == "05_XYZ_TO_ASE"
+    assert dry_log[-1]["dependency"] == (
+        "afterok:DRYRUN:chunk_001/reftraj_myjob.sh:DRYRUN:chunk_002/reftraj_myjob.sh"
+    )
 
     # Verify rendered chunk script preserves V1 invariants + Spec 7 resilience
     sh_txt = (ref_dir / "chunk_001" / "reftraj_myjob.sh").read_text(encoding="utf-8")

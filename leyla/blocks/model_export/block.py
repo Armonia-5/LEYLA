@@ -176,4 +176,5 @@ class ModelExportBlock(BaseBlock):
                 "models": [m["sanitized_label"] for m in models_manifest],
                 "atomic_numbers": sym_cfg.get("atomic_numbers"),
             },
+            jobs_completed=not ctx.dry_run,
         )

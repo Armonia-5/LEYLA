@@ -261,6 +261,7 @@ class Cp2kReftrajBlock(BaseBlock):
                     "n_chunks": n_chunks_fixed,
                     "num_frames": None,
                 },
+                jobs_completed=not ctx.dry_run,
             )
 
         if existing_manifest is not None:
@@ -366,4 +367,5 @@ class Cp2kReftrajBlock(BaseBlock):
                 "n_chunks": n_chunks_eff,
                 "skipped_completed_chunks": skipped_completed,
             },
+            jobs_completed=not ctx.dry_run,
         )

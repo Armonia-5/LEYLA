@@ -38,6 +38,7 @@ class BlockResult:
     submitted_jobs: list[dict[str, str]]
     dry_run: bool
     metadata: dict[str, Any] = field(default_factory=dict)
+    jobs_completed: bool = False
 
     @property
     def job_ids(self) -> list[str]:

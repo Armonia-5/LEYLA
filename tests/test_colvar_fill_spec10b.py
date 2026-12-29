@@ -429,14 +429,14 @@ def test_chaining_1_to_8_with_cp2k_prep_empty_chunks_and_max_frames_error(
                 elif "Step 2" in desc:
                     _write_xyz(tmp_path / "02_MACE_CALCULATOR" / "traj-above-thresh.xyz", [(0, {})])
 
-    # 1) Full chaining 1 -> 6 with mock SLURM runner verifies exact afterok DAG through colvar_fill & cp2k_prep
+    # 1) Full chaining 1 -> 6 in DRY-RUN verifies exact afterok DAG through colvar_fill & cp2k_prep
     runner = _RecordingRunner()
     orch = PipelineOrchestrator(
         get_default_registry(),
         loaded,
         tmp_path,
         cfg_path,
-        dry_run=False,
+        dry_run=True,
         slurm_runner=runner,
     )
     results = orch.run(["lammps_to_xyz", "mace_uncertainty", "soap_filter", "colvar_fill", "cp2k_reftraj", "cp2k_to_ase"])
@@ -656,7 +656,7 @@ def test_disabled_colvar_fill_preserves_soap_dependency_and_single_chunk_prep_gu
         loaded,
         tmp_path,
         cfg_path,
-        dry_run=False,
+        dry_run=True,
         slurm_runner=runner,
     )
     results = orch.run(["soap_filter", "colvar_fill", "cp2k_reftraj", "cp2k_to_ase"])

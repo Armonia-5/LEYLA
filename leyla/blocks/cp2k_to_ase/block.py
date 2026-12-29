@@ -210,4 +210,5 @@ class Cp2kToAseBlock(BaseBlock):
             artifacts={"labeled_extxyz": work_dir / final_output},
             submitted_jobs=[{"job_id": job_id, "script": script_name}],
             dry_run=ctx.dry_run,
+            jobs_completed=not ctx.dry_run,
         )

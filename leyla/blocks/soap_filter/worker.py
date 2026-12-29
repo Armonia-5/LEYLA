@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import time
 from typing import Any
 
@@ -81,6 +82,31 @@ def _ensure_list(atoms_or_list) -> list:
     return atoms_or_list if isinstance(atoms_or_list, list) else [atoms_or_list]
 
 
+_PROGRESS_IDX_RE = re.compile(r"\bidx=(\d+)\b")
+_PROGRESS_SEL_RE = re.compile(r"\bselected=(\d+)\b")
+
+
+def parse_soap_progress(progress_file: str | os.PathLike[str]) -> tuple[int, int]:
+    """Parse `soap_progress.txt`, supporting both legacy plain int and `idx=N selected=M`."""
+    with open(progress_file, "r", encoding="utf-8") as handle:
+        raw = handle.read().strip()
+    if not raw:
+        return -1, 0
+    m_idx = _PROGRESS_IDX_RE.search(raw)
+    if m_idx:
+        last_idx = int(m_idx.group(1))
+        m_sel = _PROGRESS_SEL_RE.search(raw)
+        sel_count = int(m_sel.group(1)) if m_sel else 0
+        return last_idx, sel_count
+    return int(raw), 0
+
+
+def write_soap_progress(progress_file: str | os.PathLike[str], idx: int, selected_count: int) -> None:
+    """Write resume progress marker using strict LF endings."""
+    with open(progress_file, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"idx={idx} selected={selected_count}\n")
+
+
 def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
     """Filter novel structures via batch DScribe SOAP descriptors ('threshold' or 'fps')."""
     from ase.io import read, write
@@ -122,8 +148,15 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
     new_structures = _ensure_list(read(new_data_file, format="extxyz", index=new_data_index))
     box_mode = set_box_size(new_structures, box_size)
 
-    if selection_mode == "fps" and cold_start:
+    if cold_start and selection_mode == "fps":
         training_structures: list = []
+    elif cold_start and selection_mode == "threshold":
+        # Avoid re-reading the same file and comparing every frame against itself (kernel == 1.0)
+        training_structures = new_structures[:1]
+        print(
+            "Cold-start threshold mode (training_data_file == new_data_file): "
+            "using frame 0 as initial pool without re-reading file and starting evaluation from frame 1."
+        )
     else:
         training_structures = _ensure_list(
             read(training_data_file, format="extxyz", index=training_index)
@@ -131,16 +164,26 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
         set_box_size(training_structures, box_size)
 
     if selection_mode == "threshold":
+        seeded_frame_zero = False
         if os.path.exists(progress_file):
-            with open(progress_file, "r", encoding="utf-8") as handle:
-                last_processed = int(handle.read().strip())
-            start_idx = last_processed + 1
+            last_processed, prev_prog_selected = parse_soap_progress(progress_file)
+            start_idx = max(1, last_processed + 1) if cold_start else (last_processed + 1)
             print(f"Resuming from structure {start_idx}")
+        elif cold_start and new_structures:
+            last_processed = 0
+            start_idx = 1
+            prev_prog_selected = 1
+            save_selected_structures(output_file, [new_structures[0]])
+            write_soap_progress(progress_file, 0, 1)
+            seeded_frame_zero = True
+            print("Cold-start threshold mode: seeded frame 0 into output file.")
         else:
             last_processed = -1
             start_idx = 0
+            prev_prog_selected = 0
 
         initial_selected_norm = None
+        selected_total = prev_prog_selected
         if start_idx > 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
             prev_selected = _ensure_list(read(output_file, format="extxyz", index=":"))
             set_box_size(prev_selected, box_size)
@@ -148,6 +191,7 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
                 soap, prev_selected, [centers] * len(prev_selected), n_jobs=n_jobs
             )
             initial_selected_norm = normalize_soap_vectors(prev_soap)
+            selected_total = len(prev_selected)
             print(
                 f"Restored {len(prev_selected)} previously selected structure(s) "
                 "into reference pool for resume."
@@ -168,7 +212,7 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
                     "initial_train_count": len(training_structures),
                     "resumed_pool_count": len(initial_selected_norm) if initial_selected_norm is not None else 0,
                     "evaluated": 0,
-                    "selected_count": 0,
+                    "selected_count": 1 if seeded_frame_zero else 0,
                     "selected_max_kernels": [],
                     "elapsed_seconds": time.perf_counter() - t_start,
                 },
@@ -185,11 +229,16 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
         )
         cand_soap_norm = normalize_soap_vectors(cand_soap)
 
+        progress_interval = 100
+        last_candidate_idx = len(new_structures) - 1
+        progress_state = {"selected": selected_total}
+
         def _on_step(idx: int, is_selected: bool, _max_k: float) -> None:
             if is_selected:
                 save_selected_structures(output_file, [new_structures[idx]])
-            with open(progress_file, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(str(idx))
+                progress_state["selected"] += 1
+            if is_selected or ((idx + 1) % progress_interval == 0) or (idx == last_candidate_idx):
+                write_soap_progress(progress_file, idx, progress_state["selected"])
 
         result = select_threshold(
             train_norm=train_soap_norm,
@@ -215,7 +264,7 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
                 "initial_train_count": len(training_structures),
                 "resumed_pool_count": result["resumed_pool_count"],
                 "evaluated": result["evaluated"],
-                "selected_count": len(result["selected_indices"]),
+                "selected_count": len(result["selected_indices"]) + (1 if seeded_frame_zero else 0),
                 "selected_max_kernels": result["selected_max_kernels"],
                 "elapsed_seconds": time.perf_counter() - t_start,
             },

@@ -170,7 +170,13 @@ class PipelineOrchestrator:
 
             results.append(result)
             produced.update(result.artifacts)
-            prev_job_ids = result.job_ids
+            # In LIVE mode, jobs already awaited by wait_for_jobs() must NOT be passed
+            # as --dependency=afterok:... to the next block (slurmctld purges finished jobs
+            # after MinJobAge). In --dry-run, keep synthetic DRYRUN IDs for DAG preview.
+            if self.dry_run or not result.jobs_completed:
+                prev_job_ids = result.job_ids
+            else:
+                prev_job_ids = []
 
             if not self.dry_run:
                 recorded_status = "SUBMITTED" if result.job_ids else "DONE"

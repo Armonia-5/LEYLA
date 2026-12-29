@@ -167,4 +167,5 @@ class ColvarFillBlock(BaseBlock):
             submitted_jobs=[{"job_id": job_id, "script": script_path.name}],
             dry_run=ctx.dry_run,
             metadata={"enabled": True, "synchronous": False},
+            jobs_completed=not ctx.dry_run,
         )

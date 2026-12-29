@@ -92,10 +92,13 @@ def render_slurm_script(
         sections.append("")
         sections.append(f"source {to_posix_path(env_activate)}")
 
+    env_vars: dict[str, str] = {"PYTHONUNBUFFERED": "1"}
     if extra_env:
-        sections.append("")
-        for k, v in extra_env.items():
-            sections.append(f"export {k}={v}")
+        env_vars.update(extra_env)
+
+    sections.append("")
+    for k, v in env_vars.items():
+        sections.append(f"export {k}={v}")
 
     sections.append("")
     sections.append(body.rstrip("\r\n"))

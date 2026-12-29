@@ -276,4 +276,5 @@ class MaceTrainingBlock(BaseBlock):
             submitted_jobs=submitted_jobs,
             dry_run=ctx.dry_run,
             metadata={"run_dirs": [str(p) for p in run_dirs]},
+            jobs_completed=not ctx.dry_run,
         )
