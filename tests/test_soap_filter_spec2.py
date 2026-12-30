@@ -381,3 +381,204 @@ def test_worker_fps_cold_start_end_to_end_skips_training_set_and_seeds_frame_zer
     assert "Cold-start             : True" in summary_txt
     assert "Initial train count    : 0" in summary_txt
     assert "Structures selected    : 3" in summary_txt
+
+
+def test_orig_frame_index_preserved_lammps_to_soap_to_cp2k_to_ase(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ensure orig_frame_index survives Step 1 -> Step 3 (threshold & fps) -> Step 4 -> Step 5."""
+    from leyla.blocks.cp2k_reftraj.chunking import (
+        read_xyz_frames_with_metadata,
+        write_chunks_and_manifest,
+    )
+    from leyla.blocks.cp2k_to_ase.worker import (
+        _write_source_split_outputs,
+        attach_frame_metadata_to_extxyz,
+    )
+    from leyla.blocks.lammps_to_xyz.worker import convert_lammpstrj_to_xyz
+    from leyla.blocks.soap_filter.worker import (
+        ensure_orig_frame_indices,
+        resolve_ase_slice_indices,
+    )
+
+    # 1. Helper unit checks for ASE slice resolution
+    assert resolve_ase_slice_indices(6, ":") == [0, 1, 2, 3, 4, 5]
+    assert resolve_ase_slice_indices(6, "::2") == [0, 2, 4]
+    assert resolve_ase_slice_indices(6, "1:5:2") == [1, 3]
+    assert resolve_ase_slice_indices(6, "-2:") == [4, 5]
+    assert resolve_ase_slice_indices(6, "-1") == [5]
+    assert resolve_ase_slice_indices(6, "2") == [2]
+    assert resolve_ase_slice_indices(6, "bad") is None
+    assert resolve_ase_slice_indices(6, "::0") is None
+
+    # 2. Step 1 (lammps_to_xyz) emits orig_frame_index=0, 1, ... on every header
+    lammpstrj = tmp_path / "dump.lammpstrj"
+    frame_tpl = (
+        "ITEM: TIMESTEP\n{t}\n"
+        "ITEM: NUMBER OF ATOMS\n1\n"
+        "ITEM: BOX BOUNDS pp pp pp\n0.0 10.0\n0.0 10.0\n0.0 10.0\n"
+        "ITEM: ATOMS id type x y z\n1 1 {x:.3f} 0.0 0.0\n"
+    )
+    lammpstrj.write_text(
+        "".join(frame_tpl.format(t=i * 100, x=float(i)) for i in range(6)),
+        encoding="utf-8",
+        newline="\n",
+    )
+    traj_xyz = tmp_path / "traj.xyz"
+    convert_lammpstrj_to_xyz(
+        str(lammpstrj), str(traj_xyz), ["1"], ["Si"], expected_n_atoms=1
+    )
+    step1_frames = read_xyz_frames_with_metadata(traj_xyz)
+    assert [f["orig_frame_index"] for f in step1_frames] == [0, 1, 2, 3, 4, 5]
+
+    # 3. ensure_orig_frame_indices backfills missing indices according to slice and preserves existing ones
+    class _InfoAtoms(_DummyAtoms):
+        def __init__(self, vec: list[float], info: dict | None = None):
+            super().__init__(cell=[[10, 0, 0], [0, 10, 0], [0, 0, 10]], volume=1000.0)
+            self.vec = np.array(vec, dtype=np.float64)
+            self.info = {} if info is None else dict(info)
+
+    sliced_no_info = [_InfoAtoms([1, 0, 0]), _InfoAtoms([0, 1, 0]), _InfoAtoms([0, 0, 1])]
+    ensure_orig_frame_indices(sliced_no_info, traj_xyz, "::2")
+    assert [a.info["orig_frame_index"] for a in sliced_no_info] == [0, 2, 4]
+
+    preserved = [
+        _InfoAtoms([1, 0, 0], {"orig_frame_index": 10}),
+        _InfoAtoms([0, 1, 0], {"orig_frame_index": 42}),
+        _InfoAtoms([0, 0, 1], {"orig_frame_index": 99}),
+    ]
+    ensure_orig_frame_indices(preserved, traj_xyz, "::2")
+    assert [a.info["orig_frame_index"] for a in preserved] == [10, 42, 99]
+
+    # 4. Step 3 (soap_filter) preserves/backfills orig_frame_index in BOTH threshold and fps cold-start
+    legacy_xyz = tmp_path / "legacy_no_orig.xyz"
+    legacy_xyz.write_text(
+        "".join('1\nProperties=species:S:1:pos:R:3 pbc="T T T"\nSi 0 0 0\n' for _ in range(6)),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    for mode, use_existing in (("threshold", False), ("fps", False), ("threshold", True), ("fps", True)):
+        if use_existing:
+            mock_frames = [
+                _InfoAtoms([1.0, 0.0, 0.0], {"orig_frame_index": 10}),
+                _InfoAtoms([0.0, 1.0, 0.0], {"orig_frame_index": 42}),
+                _InfoAtoms([0.0, 0.0, 1.0], {"orig_frame_index": 99}),
+            ]
+            expected_indices = [10, 42, 99]
+            src_file = str(traj_xyz)
+        else:
+            mock_frames = [
+                _InfoAtoms([1.0, 0.0, 0.0]),
+                _InfoAtoms([0.0, 1.0, 0.0]),
+                _InfoAtoms([0.0, 0.0, 1.0]),
+            ]
+            expected_indices = [0, 2, 4]
+            src_file = str(legacy_xyz)
+
+        written_frames: list[_InfoAtoms] = []
+        fake_ase = types.ModuleType("ase")
+        fake_ase_io = types.ModuleType("ase.io")
+        fake_ase_io.read = lambda filename, format=None, index=":": (
+            list(written_frames) if "selected_" in str(filename) else list(mock_frames)
+        )
+        def _fake_write_orig(filename, structures, append=False):
+            slist = structures if isinstance(structures, list) else [structures]
+            if append and Path(filename).exists():
+                written_frames.extend(slist)
+            else:
+                written_frames[:] = list(slist)
+            Path(filename).write_text("mock", encoding="utf-8", newline="\n")
+
+        fake_ase_io.write = _fake_write_orig
+        fake_ase.io = fake_ase_io
+
+        class _FakeSOAP2:
+            def __init__(self, **kwargs):
+                pass
+
+            def create(self, cfg_slice, ctr_slice, n_jobs=1):
+                return np.vstack([s.vec for s in cfg_slice])
+
+        fake_dscribe = types.ModuleType("dscribe")
+        fake_dscribe_desc = types.ModuleType("dscribe.descriptors")
+        fake_dscribe_desc.SOAP = _FakeSOAP2
+        fake_dscribe.descriptors = fake_dscribe_desc
+
+        monkeypatch.setitem(sys.modules, "ase", fake_ase)
+        monkeypatch.setitem(sys.modules, "ase.io", fake_ase_io)
+        monkeypatch.setitem(sys.modules, "dscribe", fake_dscribe)
+        monkeypatch.setitem(sys.modules, "dscribe.descriptors", fake_dscribe_desc)
+
+        out_p = tmp_path / f"selected_{mode}_{int(use_existing)}.extxyz"
+        prog_p = tmp_path / f"prog_{mode}_{int(use_existing)}.txt"
+        sum_p = tmp_path / f"sum_{mode}_{int(use_existing)}.txt"
+        compute_soap_kernel_for_new_structures(
+            {
+                "training_data_file": src_file,
+                "new_data_file": src_file,
+                "output_file": str(out_p),
+                "progress_file": str(prog_p),
+                "summary_file": str(sum_p),
+                "training_index": ":",
+                "new_data_index": "::2",
+                "selection_mode": mode,
+                "target_n_structures": 3 if mode == "fps" else None,
+                "respect_threshold": True,
+                "n_jobs": 1,
+                "zeta": 1,
+                "threshold": 0.9,
+                "species": ["Si"],
+                "r_cut": 5.0,
+                "n_max": 4,
+                "l_max": 4,
+                "average": "inner",
+                "sparse": False,
+                "box_size": "from_file",
+                "centers": [0],
+            }
+        )
+        got_indices = [f.info.get("orig_frame_index") for f in written_frames]
+        assert got_indices == expected_indices, f"Mismatch for {mode}, existing={use_existing}: {got_indices}"
+
+    # 5. End-to-end Step 4 manifest -> Step 5 metadata reattachment & source split
+    combined_in = tmp_path / "combined_for_cp2k.xyz"
+    combined_in.write_text(
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 orig_frame_index=0 selection_source=soap\nSi 0 0 0\n'
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 orig_frame_index=2 selection_source=soap\nSi 1 0 0\n'
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 orig_frame_index=5 selection_source=colvar\nSi 2 0 0\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    frames_in = read_xyz_frames_with_metadata(combined_in)
+    assert [f["orig_frame_index"] for f in frames_in] == [0, 2, 5]
+
+    manifest = write_chunks_and_manifest(
+        frames_in,
+        tmp_path / "04_REFTRAJ",
+        "combined_for_cp2k.xyz",
+        "reftraj.inp",
+        "&GLOBAL\n  PROJECT test\n&END GLOBAL\nFIRST_SNAPSHOT 1\nLAST_SNAPSHOT {{LAST_SNAPSHOT}}\n",
+        n_chunks=1,
+    )
+    frames_by_snap = {int(f["local_snap"]): f for f in manifest["chunks"][0]["frames"]}
+
+    step5_dir = tmp_path / "05_XYZ_TO_ASE"
+    step5_dir.mkdir()
+    all_extxyz = step5_dir / "all_data_active_learning.extxyz"
+    all_extxyz.write_text(
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 REF_energy=-1.0\nSi 0 0 0\n'
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 REF_energy=-2.0\nSi 1 0 0\n'
+        '1\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 REF_energy=-3.0\nSi 2 0 0\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    attach_frame_metadata_to_extxyz(all_extxyz, first_snapshot=1, chunk_frames_by_snap=frames_by_snap)
+    _write_source_split_outputs(final_output_path=all_extxyz, work_dir=step5_dir, outlier_filter_cfg=None)
+
+    all_out = read_xyz_frames_with_metadata(all_extxyz)
+    soap_out = read_xyz_frames_with_metadata(step5_dir / "new_frames_soap.extxyz")
+    colvar_out = read_xyz_frames_with_metadata(step5_dir / "new_frames_colvar.extxyz")
+    assert [f["orig_frame_index"] for f in all_out] == [0, 2, 5]
+    assert [f["orig_frame_index"] for f in soap_out] == [0, 2]
+    assert [f["orig_frame_index"] for f in colvar_out] == [5]

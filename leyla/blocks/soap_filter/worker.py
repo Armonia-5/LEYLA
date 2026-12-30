@@ -18,6 +18,7 @@ from leyla.blocks.soap_filter.selection import (
     write_soap_summary,
 )
 from leyla.core.config import load_config
+from leyla.core.utils import count_xyz_frames
 
 
 def set_box_size(structures, box_size: Any) -> str:
@@ -80,6 +81,79 @@ def save_selected_structures(filename: str, structures) -> None:
 
 def _ensure_list(atoms_or_list) -> list:
     return atoms_or_list if isinstance(atoms_or_list, list) else [atoms_or_list]
+
+
+def resolve_ase_slice_indices(total_frames: int, index_spec: Any) -> list[int] | None:
+    """Resolve an ASE index/slice specification to 0-based frame indices in [0, total_frames)."""
+    if total_frames < 0:
+        return None
+    if isinstance(index_spec, bool):
+        return None
+    if isinstance(index_spec, int):
+        idx = index_spec + total_frames if index_spec < 0 else index_spec
+        return [idx] if 0 <= idx < total_frames else None
+    if isinstance(index_spec, slice):
+        if index_spec.step == 0:
+            return None
+        return list(range(*index_spec.indices(total_frames)))
+    if isinstance(index_spec, str):
+        raw = index_spec.strip()
+        if not raw:
+            return None
+        if ":" not in raw:
+            try:
+                idx = int(raw)
+            except ValueError:
+                return None
+            if idx < 0:
+                idx += total_frames
+            return [idx] if 0 <= idx < total_frames else None
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        parsed: list[int | None] = []
+        for part in parts:
+            stripped = part.strip()
+            if not stripped:
+                parsed.append(None)
+            else:
+                try:
+                    parsed.append(int(stripped))
+                except ValueError:
+                    return None
+        if len(parsed) == 3 and parsed[2] == 0:
+            return None
+        sl = slice(*parsed)
+        return list(range(*sl.indices(total_frames)))
+    return None
+
+
+def ensure_orig_frame_indices(
+    structures: list,
+    source_file: str | os.PathLike[str],
+    index_spec: Any,
+) -> None:
+    """Backfill `atoms.info['orig_frame_index']` on frames that lack it, preserving existing values."""
+    needs_backfill = [
+        isinstance(getattr(s, "info", None), dict)
+        and ("orig_frame_index" not in s.info or s.info["orig_frame_index"] is None)
+        for s in structures
+    ]
+    if not any(needs_backfill):
+        return
+
+    indices: list[int] | None = None
+    if source_file and os.path.isfile(source_file):
+        total = count_xyz_frames(source_file)
+        mapped = resolve_ase_slice_indices(total, index_spec)
+        if mapped is not None and len(mapped) == len(structures):
+            indices = mapped
+    if indices is None:
+        indices = list(range(len(structures)))
+
+    for pos, (atoms, missing) in enumerate(zip(structures, needs_backfill)):
+        if missing:
+            atoms.info["orig_frame_index"] = int(indices[pos])
 
 
 _PROGRESS_IDX_RE = re.compile(r"\bidx=(\d+)\b")
@@ -146,6 +220,7 @@ def compute_soap_kernel_for_new_structures(cfg_step: dict[str, Any]) -> None:
     )
 
     new_structures = _ensure_list(read(new_data_file, format="extxyz", index=new_data_index))
+    ensure_orig_frame_indices(new_structures, new_data_file, new_data_index)
     box_mode = set_box_size(new_structures, box_size)
 
     if cold_start and selection_mode == "fps":

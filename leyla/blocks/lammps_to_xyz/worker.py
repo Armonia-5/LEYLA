@@ -121,7 +121,8 @@ def convert_lammpstrj_to_xyz(
                     f'{xz:.3f} {yz:.3f} {lz:.3f}"'
                 )
                 outfile.write(
-                    f'{n_atoms}\n{lattice_str} Properties=species:S:1:pos:R:3 pbc="T T T"\n'
+                    f'{n_atoms}\n{lattice_str} Properties=species:S:1:pos:R:3 pbc="T T T" '
+                    f'orig_frame_index={frame_count}\n'
                 )
 
                 atom_lines = itertools.islice(infile, n_atoms)

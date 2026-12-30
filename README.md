@@ -53,7 +53,7 @@ bash env/install_leyla_opt.sh LEYLA_OPT env/mace_float64_opt.patch
 
 What `env/install_leyla_opt.sh` installs automatically:
 1. Loads Leonardo HPC modules (`profile/base`, `python/3.11`, `gcc/12.2.0`, `cuda/12.6`, `cmake/3.27`, `openmpi/4.1.6--gcc--12.2.0-cuda-12.2`, `intel-oneapi-mkl/2024.0.0`).
-2. Creates/reuses the `LEYLA_OPT` virtualenv and installs **PyTorch `2.14.1` (CUDA 12.6)** pinned in `constraints.txt`.
+2. Creates/reuses the `LEYLA_OPT` virtualenv and installs **PyTorch (CUDA 12.6)** pinned in `constraints.txt`.
 3. Installs **`leyla`** in editable mode (`pip install -e .`).
 4. Clones **`ACEsuit/mace`** (pinned commit `4fdfccd1`), applies `env/mace_float64_opt.patch` idempotently, and installs MACE in editable mode.
 5. Installs **`cuequivariance`**, **`cuequivariance-torch`**, and **`cuequivariance-ops-torch-cu12`**.
