@@ -1,0 +1,490 @@
+################################################################################
+# LEYLA V2 CONFIGURATION
+# Centralized SLURM profiles + auto environment resolution + modular blocks
+################################################################################
+
+project:
+  name: ""                      # Optional run name (e.g., "CHA_MeOH_450K")
+  generation: ""                # Optional AL generation tag (e.g., "Gen2 - AL cycle 1")
+  notes: ""                     # Optional notes on reaction, conditions, or goal
+
+cluster:
+  env_activate: "auto"          # Resolves automatically to <sys.prefix>/bin/activate
+  python_bin: "auto"            # Resolves automatically to sys.executable
+  mace_script: "auto"           # Resolves automatically to active mace/cli/run_train.py
+  mace_eval_script: "auto"      # Resolves automatically to active mace/cli/eval_configs.py
+  nvrtc_cache_dir: "${HOME}/.cache/cueq_nvrtc"  # On Leonardo, move to /leonardo_scratch/large/userexternal/$USER/.cache/cueq_nvrtc if $HOME quota is tight
+  mail_user: "alemori09102000@gmail.com"
+  mail_type: "END,FAIL"
+  profiles:
+    cpu_dcgp:
+      nodes: 1
+      ntasks: 1
+      cpus_per_task: 64
+      gres: "tmpfs:100g"
+      time: "00:30:00"
+      account: "IscrB_MET2SAF_0"
+      partition: "dcgp_usr_prod"
+      qos: "dcgp_qos_dbg"
+      modules: []
+    gpu_boost:
+      nodes: 1
+      ntasks: 1
+      cpus_per_task: 8
+      gres: "gpu:1"
+      time: "72:00:00"
+      account: "IscrB_MET2SAF"
+      partition: "boost_usr_prod"
+      qos: "boost_qos_lprod"
+      modules:
+        - "profile/base"
+        - "gcc/12.2.0"
+        - "cuda/12.6"
+        - "openmpi/4.1.6--gcc--12.2.0-cuda-12.2"
+        - "intel-oneapi-mkl/2024.0.0"
+
+system:
+  lammps_types: [1, 2, 3, 4, 5]
+  xyz_elements: ["Si", "O", "Al", "H", "C"]
+  expected_n_atoms: 118
+
+blocks:
+  ##############################################
+  # BLOCK 1: LAMMPS TO XYZ
+  lammps_to_xyz:
+    dirname: "01_LAMMPS_TO_XYZ"
+    input_file: "all_0.lammpstrj"
+    output_file: "traj.xyz"
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 112
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "lammpstoxyz"
+      output: "screening.out"
+      error: "screening.err"
+
+  ##############################################
+  # BLOCK 2: MACE UNCERTAINTY CALCULATOR
+  mace_uncertainty:
+    dirname: "02_MACE_CALCULATOR"
+    models:
+      - "fine_tuning_model_five_states_LEYLA_SEED_1_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_2_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_3_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_4_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_5_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_6_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_7_GPU.model"
+      - "fine_tuning_model_five_states_LEYLA_SEED_8_GPU.model"
+    model_type: "MACE"
+    input_file: "traj.xyz"
+    output_file: "traj-std.xyz"
+    out_thresh: "traj-above-thresh.xyz"
+    threshold: 0.03         # (min uncertainty)
+    threshold_max: 0.25     # (max uncertainty) Beyond this it is discarded
+    stride: 1
+    enable_cueq: true                   # true accelerates GPU inference via cuEquivariance (set false if cuequivariance is not installed)
+    default_dtype: "float64"            # "float64" (recommended for strict accuracy) or "float32"
+    plotfile: "uncertainty_histogram.png"
+    cdf_plotfile: "uncertainty_cdf.png" # Separate cumulative distribution curve (CDF) plot
+    out_data: "file_for_plot.dat"
+    out_raw: "file_for_plot_raw.dat"
+    out_cdf: "uncertainty_cdf.dat"      # Separate gnuplot-ready CDF data (3 columns: sigma, fraction, percent)
+    summary_file: "mace_uncertainty_summary.txt"
+    slurm:
+      profile: "gpu_boost"
+      nodes: 4
+      ntasks: 4
+      ntasks_per_node: 1
+      cpus_per_task: 4
+      time: "24:00:00"
+      qos: "normal"
+      job_name: "mace_calculator"
+      output: "lammps.out"
+      error: "lammps.err"
+
+  ##############################################
+  # BLOCK 3: SOAP FILTERING
+  soap_filter:
+    dirname: "03_SOAP"
+    training_data_file: "all_data_leyla_test.extxyz"
+    new_data_file: "traj-above-thresh.xyz"
+    output_file: "selected_with_soap_final.extxyz"
+    progress_file: "soap_progress.txt"
+    summary_file: "soap_summary.txt"
+
+    # Structure Selection (ASE Index)
+    training_index: ":"
+    new_data_index: "::1"
+
+    # Selection Mode & Performance
+    # "threshold": V1 sequential kernel < threshold (100% behavioral & mathematical parity)
+    # "fps": Farthest Point Sampling selecting up to target_n_structures diverse frames
+    selection_mode: "threshold"
+    target_n_structures: null         # Used in "fps": target/max number K of structures to select (int >= 1)
+    respect_threshold: true           # In "fps": true = stop early if remaining candidates have max_kernel >= threshold; false = force K structures
+    n_jobs: "auto"                    # "auto" reads SLURM_CPUS_PER_TASK (fallback 1), or explicit int >= 1 / -1
+    verbose_kernels: false            # Set true only for per-pair kernel debug logging
+
+    # SOAP / Kernel Algorithm Parameters
+    zeta: 1
+    threshold: 0.9990
+
+    # SOAP Descriptor (DScribe)
+    species: ["Si", "H", "O", "Al", "C"]
+    r_cut: 5.0
+    n_max: 4
+    l_max: 4
+    average: "inner"
+    sparse: false
+
+    # Geometry and Atomic Centers
+    # Fixed 3x3 cell matrix (V1 default) OR "from_file" to preserve per-frame Lattice (NPT / multi-structure)
+    box_size:
+      - [13.720, 0.000, 0.000]
+      - [-6.860, 11.882, 0.000]
+      - [0.000, 0.000, 14.806]
+    centers: [53, 69, 19, 33, 99, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117]
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 64
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "soap"
+      output: "screening.out"
+      error: "screening.err"
+
+  ##############################################
+  # BLOCK 3B: OPTIONAL PRE-CP2K CV ENRICHMENT (Spec 10b)
+  colvar_fill:
+    enabled: false                          # false = skipped cleanly (Step 4 reads 03_SOAP directly)
+    dirname: "03B_COLVAR_FILL"
+    colvar_file: "COLVAR"                   # Required if enabled: true (fail-fast if missing/empty)
+    colvar_stride: 1
+    cv_columns: ["deep.node-0", "deep.node-1"]
+    cv_space_id: null                       # Optional CV space signature (e.g. "deeptda_v1"); null uses column labels
+    use_previous_cv_headers: true           # false ignores legacy cv_* headers from previous generations
+    prev_colvar_file: null                  # Optional COLVAR for legacy dataset points without cv_* headers
+    cv_bounds: null                         # Optional [[min0, max0], ...]
+    grid_spacing: null                      # Optional [dx, dy, ...]; null uses n_bins
+    n_bins: 40
+    frames_per_cell: 1                      # Frames extracted per empty CV grid cell
+    max_added_frames: null                  # Optional cap (e.g. 50) to bound CP2K budget; null = no cap
+    strategy: "highest_safe_uncertainty"    # "highest_safe_uncertainty" | "random"
+    max_uncertainty: null                   # null inherits blocks.mace_uncertainty.threshold_max
+    fallback_lowest_if_all_above_max: true  # true picks lowest sigma in cell (+ warning); false skips cell
+    seed: 42
+    out_combined_xyz: "combined_for_cp2k.xyz"
+    out_added_xyz: "colvar_added.xyz"
+    write_pdb: false
+    slurm:                                  # Used only when queued behind soap_filter
+      profile: "cpu_dcgp"
+      partition: "dcgp_usr_prod"
+      time: "00:30:00"
+      ntasks: 1
+      cpus_per_task: 4
+      job_name: "colvar_fill"
+      output: "colvar_fill.out"
+      error: "colvar_fill.err"
+
+  ##############################################
+  # BLOCK 4: CP2K REFTRAJ EVALUATION
+  cp2k_reftraj:
+    dirname: "04_REFTRAJ"
+    inp_file: "intermediate_reftraj.inp"
+    traj_file: "selected_with_soap_final.xyz"
+    coord_dat: "coord.dat"
+    coord_xyz: "coord.xyz"
+    cp2k_bin: "cp2k.popt"
+    modules:
+      - "profile/chem-phys"
+      - "cp2k/2024.1--intel-oneapi-mpi--2021.10.0--intel--2021.10.0"
+    # Parallel Chunking & Walltime Resilience (Spec 7; n_chunks: 1 preserves exact V1 mode)
+    n_chunks: 1                         # 1 = single job (V1 mode); >1 = M parallel contiguous chunks
+    max_frames_per_chunk: null          # Alternative to n_chunks: e.g. 50 sets M = ceil(N / 50)
+    reorder_by_orig_frame_index: false  # true = sort by orig_frame_index before splitting (keeps .wfn continuity after FPS)
+    auto_resubmit_on_timeout: false     # true = trap SIGTERM via --signal=B:TERM and auto-resubmit pending chunk
+    walltime_signal_sec: 300            # SLURM pre-timeout warning signal seconds (used if auto_resubmit_on_timeout: true)
+    max_walltime_resubmits: 3           # Maximum timeout auto-resubmits per chunk
+    slurm:
+      profile: "cpu_dcgp"
+      ntasks: 112
+      cpus_per_task: 1
+      time: "48:00:00"
+      qos: "dcgp_qos_lprod"
+      job_name: "reftraj"
+      output: "cp2k.out"
+      error: "cp2k.err"
+      mail: true
+
+  ##############################################
+  # BLOCK 5: CP2K TO ASE CONVERSION
+  cp2k_to_ase:
+    dirname: "05_XYZ_TO_ASE"
+    final_output_name: "all_data_active_learning.extxyz"
+    cp2k_output_name: "output"
+    allow_partial_chunks: false         # false = fail merge if any parallel cp2k_reftraj chunk is not COMPLETED
+    files_to_keep:
+      - "cha_MD-pos-1.xyz"
+      - "cha_MD-forces-frc-1.xyz"
+      - "cha_MD-1.ener"
+      - "output"
+      - "README.txt"
+      - "conversion_myjob"
+      - "cp2k.out"
+      - "cp2k.err"
+      - "leyla_config.yaml"
+    outlier_filter:
+      enabled: false                    # Set true to filter energetic/force outliers post-merge (false = 100% V1 parity)
+      # "mad" (robust: median +/- k*1.4826*MAD, immune to extreme outlier masking; falls back to std if MAD==0)
+      # "std" (classic: mean +/- k*sigma)
+      method: "mad"
+      k: 3.0                            # Threshold multiplier (e.g., 3.0, 3.5, 4.0)
+      # Reference pool for median/MAD estimation:
+      # "batch_only" (V1/Spec 1 default: stats on new batch alone)
+      # "reference_pool" (Spec 10c: stats on read-only reference_dataset_file + new batch; rejects only new frames)
+      mad_reference_mode: "batch_only"
+      reference_dataset_file: null      # Read-only reference extxyz (auto-fallback to train_file when null)
+      append_reference_after_filter: false  # If true, outputs reference + surviving new frames into final_output_name
+      # "energy_per_atom" (E/N in eV/atom; invariant when atom count N is constant)
+      # "formation_energy_per_atom" ((E - sum E0)/N; required when frames have varying stoichiometry/N)
+      energy_mode: "energy_per_atom"
+      e0s_source: "auto"                # "auto" inherits blocks.mace_training.common_args.E0s, or explicit {Z: E0_eV} dict
+      max_force_threshold: null         # Optional physical force cap max ||F_i|| [eV/A] (e.g. 25.0); null = disabled
+      rejected_file: "rejected_outliers.extxyz"
+      summary_file: "outlier_filter_summary.txt"
+      energy_plot: "outlier_energy_dist.png"
+      energy_data: "outlier_energy_data.dat"
+      force_plot: "outlier_force_dist.png"
+      force_data: "outlier_force_data.dat"
+    slurm:
+      profile: "cpu_dcgp"
+      cpus_per_task: 64
+      time: "00:30:00"
+      qos: "dcgp_qos_dbg"
+      job_name: "conversion"
+      output: "cp2k.out"
+      error: "cp2k.err"
+
+  ##############################################
+  # BLOCK 6: MACE FINE-TUNING
+  mace_training:
+    dirname: "06_MACE_TRAINING"
+    slurm:
+      profile: "gpu_boost"
+      cpus_per_task: 8
+      time: "72:00:00"
+      qos: "boost_qos_lprod"
+      job_name: "ft_seed_{{SEED}}"
+      output: "lammps.out"
+      error: "lammps.err"
+    common_args:
+      train_file: "all_data_leyla_AL_1.extxyz"
+      foundation_model: "mace-mpa-0-medium.model"
+      pt_train_file: "selected_configs.xyz"
+      valid_fraction: 0.05
+      weight_pt: 1.0
+      atomic_numbers: "[1,6,8,13,14]"
+      multiheads_finetuning: "True"
+      forces_key: "REF_forces"
+      energy_key: "REF_energy"
+      E0s: "{1:-12.6261396984572,6:-146.374435285905,8:-431.599590441832,13:-52.8805458973278,14:-102.424381742239}"
+      model: "MACE"
+      hidden_irreps: "256x0e"
+      num_interactions: 2
+      num_channels: 256
+      max_L: 2
+      correlation: 3
+      r_max: 7
+      enable_cueq: "True"
+      # Keep False by default: cueq_conv_fusion="True" in float64 with pt_train_file
+      # can trigger CUDA segfaults on 0-edge configurations.
+      cueq_conv_fusion: "False"
+      batch_size: 10
+      ema: true
+      error_table: "PerAtomRMSE"
+      default_dtype: "float64"
+      device: "cuda"
+      amsgrad: true
+      patience: 20
+      save_cpu: true
+      max_num_epochs: 2000
+    runs:
+      - id: 1
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_1_GPU"
+        seed: 121
+      - id: 2
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_2_GPU"
+        seed: 292
+      - id: 3
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_3_GPU"
+        seed: 343
+      - id: 4
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_4_GPU"
+        seed: 455
+      - id: 5
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_5_GPU"
+        seed: 574
+      - id: 6
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_6_GPU"
+        seed: 671
+      - id: 7
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_7_GPU"
+        seed: 752
+      - id: 8
+        name: "fine_tuning_model_five_states_LEYLA_AL_1_SEED_8_GPU"
+        seed: 833
+
+  ##############################################
+  # BLOCK 7: MODEL SELECTION
+  model_selection:
+    dirname: "MODEL"
+    log_file: "auto"              # Inherits blocks.mace_training.slurm.output (fallback: "lammps.out")
+    summary_file: "model_selection_summary.txt"
+
+  ##############################################
+  # BLOCK 8: MODEL EXPORT (LAMMPS .pt & SYMMETRIX) (Spec 6)
+  model_export:
+    dirname: "08_MODEL_EXPORT"
+    formats: ["lammps_pt", "symmetrix"]  # Any subset of: "lammps_pt", "symmetrix", "turbomace"
+    models:
+      - path: "auto"              # "auto" inherits the winning .model from MODEL/ (model_selection)
+        label: "best_model"       # Clean prefix for exported files
+        head: "Default"           # Multi-head key for LAMMPS_MACE (null for single-head/foundation)
+    lammps_pt:
+      convert_cueq_to_e3nn: true  # Automatically convert cuEq layers -> e3nn before jit.compile
+      dtype: "float64"            # "float64" (recommended) or "float32"
+      verify_reload: true         # Verify torch.jit.load(...) immediately after saving
+    symmetrix:
+      executable: "symmetrix_extract_mace"
+      atomic_numbers: "auto"      # "auto" reads mace_training.common_args.atomic_numbers or system.xyz_elements
+      extra_args: []              # Optional extra CLI flags
+    turbomace:
+      output_suffix: ".tmace"     # Output file name: <label><output_suffix>
+      head: null                  # null auto-inherits mace_training head when multiheads_finetuning is active; "" or false disables head selection
+      filter_elements: true       # Restrict foundation models (89 elements) to resolved atomic_numbers (works on single-head & multi-head via Python API)
+      merge_symcon: null          # Optional optimization: null | "exact" | "fp64"
+      factor_symcon: false        # Optional optimization: factor symmetric contractions
+      extra_args: []              # Optional CLI fallback flags (only for single-head or without filter_elements)
+      export_bin: "turbomace-export"
+    slurm:
+      profile: "gpu_boost"
+      gres: "gpu:1"
+      cpus_per_task: 8
+      time: "00:30:00"
+      qos: "boost_qos_dbg"
+      job_name: "model_export"
+      output: "model_export.out"
+      error: "model_export.err"
+
+  ##############################################
+  # TRANSVERSAL BLOCK: MAE / RMSE EVALUATION (Spec 5)
+  mae_eval:
+    dirname: "MAE_EVAL"
+    test_set:
+      mode: "existing"            # "existing" | "generate_test_set"
+      existing_path: "05_XYZ_TO_ASE/all_data_active_learning.extxyz"
+      source_traj: "01_LAMMPS_TO_XYZ/traj.xyz"
+      n_structures: 50
+      exclude_files:
+        - "03_SOAP/selected_with_soap_final.extxyz"
+        - "05_XYZ_TO_ASE/all_data_active_learning.extxyz"
+      seed: 42
+      cp2k_inp: "intermediate_reftraj.inp"
+      outlier_filter:
+        enabled: false
+    models:
+      - label: "selected_model"
+        path: "auto"              # Resolves automatically from MODEL/*.model or explicit path
+        head: null
+      # - label: "foundation_mpa0"
+      #   path: "/path/to/mace-mpa-0-medium.model"
+      #   head: "mpa_0"           # Optional multi-head key (passed as --head only if set)
+    eval_args:
+      default_dtype: "float64"
+      device: "cuda"
+      batch_size: 10
+      enable_cueq: false          # Set true only if tested on your Leonardo MACE/cuEq stack
+      eval_energy: true           # Set false for pure zero-shot models with incompatible E0s
+      compute_stress: false
+    analysis:
+      energy_alignment: "mean_shift"  # "mean_shift" (remove constant DFT/MACE offset) | "none"
+      n_worst: 10
+      summary_file: "errors_summary.txt"
+      worst_file: "worst_structures.extxyz"
+      per_frame_file: "per_frame_errors.dat"
+      qbc_file: "qbc_calibration.dat"
+      qbc_plot: "qbc_calibration.png"
+      plot: true
+    slurm:
+      profile: "gpu_boost"
+      time: "02:00:00"
+      job_name: "leyla_mae_eval"
+      output: "mae_eval.out"
+      error: "mae_eval.err"
+
+################################################################################
+# TRANSVERSAL SYNCHRONOUS TOOLS (run locally on login node, no SLURM job)
+################################################################################
+transversal:
+  colvar_viz:
+    dirname: "COLVAR_VIZ"
+    colvar_file: "COLVAR"               # Single or concatenated multi-walker PLUMED COLVAR path
+    colvar_stride: 1                    # Stride over non-comment COLVAR rows (1 = keep all)
+    cv_columns: ["deep.node-0", "deep.node-1"]  # '#! FIELDS' names OR 1-based column indices (1D, 2D, or 3D+)
+    cv_space_id: null                   # Optional CV space signature matching blocks.colvar_fill.cv_space_id
+    use_previous_cv_headers: true       # false ignores legacy cv_* headers when plotting 05_cv_dataset_overall
+    plot_pairs: null                    # For 3+ CVs: e.g. [[0, 1], [0, 2]]; null plots all ordered pairs
+    cv_bounds: null                     # Optional [[min0, max0], [min1, max1], ...] zoom/filter; null = auto
+    grid_spacing: null                  # Optional [dx, dy, ...] binning step; null uses n_bins
+    n_bins: 40                          # Bins per axis when grid_spacing is null (coverage/statistics grid)
+    viz_bins: null                      # Visual histogram resolution for plots (null = max(2*n_bins, 80))
+
+    # Optional overlay sources (skipped cleanly if null/missing on disk)
+    traj_xyz: null                      # Auto default: Step 1 output (01_LAMMPS_TO_XYZ/traj.xyz)
+    qbc_xyz: null                       # Auto default: Step 2 output (02_MACE_CALCULATOR/traj-std.xyz)
+    soap_xyz: null                      # Auto default: Step 3 output (03_SOAP/selected_with_soap_final.extxyz)
+    cp2k_extxyz: null                   # Auto default: Step 5 output (05_XYZ_TO_ASE/all_data_active_learning.extxyz)
+    prev_colvar_file: null              # Optional COLVAR for legacy dataset points without cv_* header metadata
+    mae_errors_file: null               # Auto default: MAE_EVAL/**/per_frame_errors.dat
+
+    # Optional disjoint stratified CV test extraction (ready for mae_eval)
+    stratified_test:
+      enabled: false
+      n_frames: 50
+      seed: 42
+      out_filename: "cv_stratified_test.xyz"
+      write_pdb: false                  # Set true to also write .pdb via ASE (exact triclinic cells)
+
+  # Targeted CV hotspot refinement rounds -> isolated REFINEMENTS/round_XX/ workspaces (Spec 10c)
+  colvar_refine:
+    dirname: "REFINEMENTS"
+    colvar_file: "COLVAR"
+    colvar_stride: 1
+    cv_columns: ["deep.node-0", "deep.node-1"]
+    cv_space_id: null
+    cv_bounds: null
+    grid_spacing: null
+    n_bins: 40
+    source_traj: null                   # Auto default: Step 1 output (01_LAMMPS_TO_XYZ/traj.xyz)
+    mae_errors_file: null               # Path to MAE_EVAL/**/per_frame_errors.dat (meV/A auto-converted to eV/A)
+    post_qbc_xyz: null                  # Path to post-training QBC uncertainty XYZ (warns if inside Step 2 dir)
+    combine_mode: "or"                  # "or" (union) | "and" (intersection) when both MAE and QBC are set
+    mae_threshold_mode: "relative_mae"  # "relative_mae" | "mad" | "absolute"
+    mae_relative_factor: 2.0            # Used when mae_threshold_mode == "relative_mae"
+    mae_mad_k: 3.0                      # Used when mae_threshold_mode == "mad" (median + k*1.4826*MAD)
+    min_mae_f: null                     # Optional explicit force MAE threshold [eV/A] for "absolute" mode
+    min_mae_e: null                     # Optional explicit energy error threshold [eV/atom]
+    mae_f_floor: 0.05                   # Protective minimum force MAE floor [eV/A] against false positives
+    mae_e_floor: null                   # Optional energy error floor [eV/atom]
+    qbc_min: null                       # null inherits blocks.mace_uncertainty.threshold_min / threshold
+    qbc_max: null                       # null inherits blocks.mace_uncertainty.threshold_max
+    neighbor_radius: 0                  # Chebyshev grid radius expanding around hotspot cells
+    frames_per_hotspot_cell: 2          # Max unseen frames picked per hotspot cell
+    max_added_frames: 100               # Global cap per refinement round (null = unlimited)
+    strategy: "highest_safe_uncertainty"  # "highest_safe_uncertainty" | "random"
+    fallback_lowest_if_all_above_max: true
+    seed: 42
+    write_pdb: false                    # Set true to also export candidates_for_cp2k.pdb via ASE
+    auto_submit: false                  # false = print ready command; true = launch Steps 4 -> 8 inside round_XX/
