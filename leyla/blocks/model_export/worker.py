@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import json
 import os
 import re
@@ -368,6 +369,22 @@ def build_turbomace_command(
     return cmd
 
 
+def _resolve_turbomace_pass(
+    module_candidates: tuple[str, ...],
+    func_name: str,
+) -> Any | None:
+    """Resolve an optional TurboMACE optimization/filter pass across versions."""
+    for mod_name in module_candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+        except (ModuleNotFoundError, ImportError):
+            continue
+        fn = getattr(mod, func_name, None)
+        if callable(fn):
+            return fn
+    return None
+
+
 def export_turbomace_model(
     model_path: str | Path,
     output_path: str | Path,
@@ -403,7 +420,7 @@ def export_turbomace_model(
             elements = _validate_z_list(list(atomic_numbers), "atomic_numbers")
         else:
             log(
-                "[WARNING] [model_export/turbomace] filter_elements=true but atomic_numbers "
+                "[model_export/turbomace] filter_elements=true but atomic_numbers "
                 "could not be resolved; skipping element restriction.",
                 "WARNING",
             )
@@ -457,15 +474,26 @@ def export_turbomace_model(
                 "tensors": None,
                 "merge_symcon": merge_mode,
                 "factor_symcon": bool(factor_symcon),
+                "turbomace_version": None,
+                "applied_passes": [],
+                "skipped_passes": [],
                 "mode": "cli",
             },
         }
 
     # Python API path (lazy imports keep worker importable without turbomace installed)
+    import turbomace as _tm_pkg
     from turbomace.export.checkpoint import export_model_file
+
+    tm_version = str(getattr(_tm_pkg, "__version__", "unknown"))
 
     if head_str is not None:
         prog = export_model_file(str(src_model), head=head_str)
+        if not isinstance(getattr(prog, "meta", None), dict):
+            raise RuntimeError(
+                f"TurboMACE export safety check failed: prog.meta is not a dict "
+                f"(got {type(getattr(prog, 'meta', None)).__name__})."
+            )
         if prog.meta.get("program_heads"):
             raise RuntimeError(
                 f"TurboMACE export safety check failed for head='{head_str}': "
@@ -479,7 +507,7 @@ def export_turbomace_model(
         extra_ops = sorted({op.op for op in prog.ops if op.op not in _ALLOWED_TURBOMACE_OPS})
         if extra_ops:
             log(
-                f"[WARNING] [model_export/turbomace] Unexpected ops in exported program "
+                f"[model_export/turbomace] Unexpected ops in exported program "
                 f"for head='{head_str}': {extra_ops}",
                 "WARNING",
             )
@@ -489,20 +517,59 @@ def export_turbomace_model(
     else:
         prog = export_model_file(str(src_model))
 
-    # Apply optional optimizations in exact turbomace cli.py order
+    # Apply optional passes in exact turbomace cli.py order (dual-version safe:
+    # PyPI turbomace 0.1.1 lacks _symcon, _moments, and _single_element).
+    applied_passes: list[str] = []
+    skipped_passes: list[str] = []
+
     if merge_mode is not None:
-        from turbomace.export._symcon import merge_symcon as _tm_merge_symcon
+        _tm_merge_symcon = _resolve_turbomace_pass(
+            ("turbomace.export._symcon", "turbomace.export"),
+            "merge_symcon",
+        )
+        if _tm_merge_symcon is not None:
+            prog = _tm_merge_symcon(prog, mode=merge_mode)
+            applied_passes.append(f"merge_symcon({merge_mode})")
+        else:
+            skipped_passes.append(f"merge_symcon({merge_mode})")
+            log(
+                f"[model_export/turbomace] Optional pass 'merge_symcon(mode={merge_mode})' "
+                f"is not available in turbomace {tm_version}; skipping.",
+                "WARNING",
+            )
 
-        prog = _tm_merge_symcon(prog, mode=merge_mode)
     if factor_symcon:
-        from turbomace.export._moments import factor_symcon as _tm_factor_symcon
-
-        prog = _tm_factor_symcon(prog)
+        _tm_factor_symcon = _resolve_turbomace_pass(
+            ("turbomace.export._moments", "turbomace.export"),
+            "factor_symcon",
+        )
+        if _tm_factor_symcon is not None:
+            prog = _tm_factor_symcon(prog)
+            applied_passes.append("factor_symcon")
+        else:
+            skipped_passes.append("factor_symcon")
+            log(
+                f"[model_export/turbomace] Optional pass 'factor_symcon' "
+                f"is not available in turbomace {tm_version}; skipping.",
+                "WARNING",
+            )
 
     if elements is not None:
-        from turbomace.export._single_element import restrict_elements as _tm_restrict_elements
-
-        prog = _tm_restrict_elements(prog, elements)
+        _tm_restrict_elements = _resolve_turbomace_pass(
+            ("turbomace.export._single_element", "turbomace.export"),
+            "restrict_elements",
+        )
+        if _tm_restrict_elements is not None:
+            prog = _tm_restrict_elements(prog, elements)
+            applied_passes.append("restrict_elements")
+        else:
+            skipped_passes.append("restrict_elements")
+            log(
+                f"[model_export/turbomace] Optional pass 'restrict_elements' "
+                f"is not available in turbomace {tm_version}; skipping element filtering "
+                "and saving all model elements.",
+                "WARNING",
+            )
 
     ensure_dir(dst_path.parent)
     prog.save(str(dst_path))
@@ -514,13 +581,27 @@ def export_turbomace_model(
 
     n_ops = len(getattr(prog, "ops", ()))
     n_tensors = len(getattr(prog, "tensors", ()))
-    out_elements = prog.meta.get("atomic_numbers")
+    meta_dict = getattr(prog, "meta", {})
+    out_elements = meta_dict.get("atomic_numbers") if isinstance(meta_dict, dict) else None
     size_mb = dst_path.stat().st_size / (1024.0 * 1024.0)
 
     log(
         f"[model_export/turbomace] Saved '{to_posix_path(dst_path)}' "
-        f"(head={head_str}, ops={n_ops}, tensors={n_tensors}, atomic_numbers={out_elements})"
+        f"(turbomace={tm_version}, head={head_str}, ops={n_ops}, tensors={n_tensors}, "
+        f"atomic_numbers={out_elements}, applied={applied_passes}, skipped={skipped_passes})"
     )
+
+    detail_parts = [
+        f"turbomace={tm_version}",
+        f"head={head_str}",
+        f"ops={n_ops}",
+        f"tensors={n_tensors}",
+        f"elements={out_elements}",
+        f"merge_symcon={merge_mode}",
+        f"factor_symcon={bool(factor_symcon)}",
+    ]
+    if skipped_passes:
+        detail_parts.append(f"skipped_passes={skipped_passes}")
 
     return {
         "format": "turbomace",
@@ -528,11 +609,7 @@ def export_turbomace_model(
         "produced_files": [to_posix_path(dst_path)],
         "size_mb": round(size_mb, 4),
         "status": "OK",
-        "detail": (
-            f"head={head_str}, ops={n_ops}, tensors={n_tensors}, "
-            f"elements={out_elements}, merge_symcon={merge_mode}, "
-            f"factor_symcon={bool(factor_symcon)}"
-        ),
+        "detail": ", ".join(detail_parts),
         "metadata": {
             "head": head_str,
             "elements": out_elements,
@@ -540,6 +617,9 @@ def export_turbomace_model(
             "tensors": n_tensors,
             "merge_symcon": merge_mode,
             "factor_symcon": bool(factor_symcon),
+            "turbomace_version": tm_version,
+            "applied_passes": applied_passes,
+            "skipped_passes": skipped_passes,
             "mode": "python_api",
         },
     }

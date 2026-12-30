@@ -867,3 +867,97 @@ def test_turbomace_config_check_dry_run_ld_preload_and_three_format_manifest(
     summary_text = Path(worker_out["summary_file"]).read_text(encoding="utf-8")
     assert "turbomace" in summary_text
     assert "best.tmace" in summary_text
+
+
+def test_turbomace_011_dual_version_skips_missing_optional_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model_file = tmp_path / "ft_011.model"
+    model_file.write_bytes(b"MODEL")
+
+    class _FakeOp:
+        def __init__(self, op: str) -> None:
+            self.op = op
+
+    class _FakeProg:
+        def __init__(self, head: str) -> None:
+            self.meta = {"head": head, "heads": ["pt_head", head], "program_heads": None, "atomic_numbers": [1, 6, 8, 14]}
+            self.ops = [_FakeOp("embed"), _FakeOp("conv"), _FakeOp("energy")]
+            self.tensors = ["t0", "t1"]
+
+        def save(self, out_path: str) -> None:
+            Path(out_path).write_bytes(b"TMACE_011_BYTES")
+
+    # Simulate PyPI turbomace 0.1.1 (no _symcon, _moments, _single_element)
+    tm_pkg = types.ModuleType("turbomace")
+    tm_pkg.__version__ = "0.1.1"  # type: ignore[attr-defined]
+    tm_export = types.ModuleType("turbomace.export")
+    tm_ckpt = types.ModuleType("turbomace.export.checkpoint")
+    tm_ckpt.export_model_file = lambda _p, head=None: _FakeProg(head or "Default")  # type: ignore[attr-defined]
+    tm_export.checkpoint = tm_ckpt  # type: ignore[attr-defined]
+    tm_pkg.export = tm_export  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "turbomace", tm_pkg)
+    monkeypatch.setitem(sys.modules, "turbomace.export", tm_export)
+    monkeypatch.setitem(sys.modules, "turbomace.export.checkpoint", tm_ckpt)
+    for absent_mod in (
+        "turbomace.export._symcon",
+        "turbomace.export._moments",
+        "turbomace.export._single_element",
+    ):
+        monkeypatch.setitem(sys.modules, absent_mod, None)  # triggers ModuleNotFoundError on import
+
+    work_dir = tmp_path / "08_EXPORT_011"
+    work_dir.mkdir()
+    manifest_path = work_dir / "model_export_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "work_dir": work_dir.as_posix(),
+                "formats": ["turbomace"],
+                "models": [
+                    {
+                        "label": "seed8",
+                        "sanitized_label": "seed8",
+                        "path": model_file.as_posix(),
+                        "head": "Default",
+                    }
+                ],
+                "turbomace": {
+                    "output_suffix": ".tmace",
+                    "head": "Default",
+                    "filter_elements": True,
+                    "atomic_numbers": [1, 8, 14],
+                    "merge_symcon": "exact",
+                    "factor_symcon": True,
+                    "extra_args": [],
+                },
+                "summary_file": "model_export_summary.txt",
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    out = run_worker_from_manifest(manifest_path)
+    stdout = capsys.readouterr().out
+
+    assert out["errors"] == []
+    assert (work_dir / "seed8.tmace").exists()
+    rec = out["exports"][0]
+    assert rec["status"] == "OK"
+    assert rec["metadata"]["turbomace_version"] == "0.1.1"
+    assert rec["metadata"]["applied_passes"] == []
+    assert rec["metadata"]["skipped_passes"] == [
+        "merge_symcon(exact)",
+        "factor_symcon",
+        "restrict_elements",
+    ]
+    assert "0.1.1" in stdout
+    assert "merge_symcon" in stdout and "factor_symcon" in stdout and "restrict_elements" in stdout
+    assert "[WARNING] [WARNING]" not in stdout
+
+    results_json = json.loads((work_dir / "model_export_results.json").read_text(encoding="utf-8"))
+    assert results_json["exports"][0]["metadata"]["skipped_passes"] == rec["metadata"]["skipped_passes"]
+    summary_txt = Path(out["summary_file"]).read_text(encoding="utf-8")
+    assert "skipped_passes=" in summary_txt

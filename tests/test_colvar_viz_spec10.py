@@ -656,6 +656,7 @@ def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
         "titles": [],
         "xlims": [],
         "ylims": [],
+        "scatter_labels": [],
     }
 
     class _RecCmap:
@@ -690,6 +691,8 @@ def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
             return object()
 
         def scatter(self, *a, **kw):
+            if "label" in kw:
+                events["scatter_labels"].append(kw["label"])
             return object()
 
         def set_xlim(self, lo, hi) -> None:
@@ -755,6 +758,19 @@ def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
         viz_bins=None,
         explicit_cv_bounds=None,
         grid_spacing=None,
+        qbc_layer={
+            "orig_indices": np.arange(5),
+            "cv_values": bg_cv[:5],
+            "values": np.linspace(0.1, 0.5, 5),
+        },
+        cp2k_layer={"orig_indices": np.arange(3), "cv_values": bg_cv[:3]},
+        mae_layer={
+            "orig_indices": np.arange(4),
+            "cv_values": bg_cv[:4],
+            "values": np.linspace(10.0, 40.0, 4),
+            "energy_errors": np.linspace(1.0, 2.0, 4),
+        },
+        new_layer={"orig_indices": np.arange(3), "cv_values": bg_cv[:3]},
     )
 
     assert (tmp_path / "viz_pub" / "01_cv_background.png").is_file()
@@ -766,13 +782,17 @@ def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
     assert "Frame count (log scale)" in events["cbar_labels"]
     assert len(events["contours"]) >= 1
     assert "N = 200" in events["titles"][0]
+    assert "QBC frames (N = 5)" in events["scatter_labels"]
+    assert "CP2K converged (N = 3)" in events["scatter_labels"]
+    assert "MAE frames (N = 4)" in events["scatter_labels"]
+    assert "New dataset (N = 3)" in events["scatter_labels"]
 
     # Axis limits include 4% padding beyond raw min/max
     raw_x0, raw_x1 = float(np.min(bg_cv[:, 0])), float(np.max(bg_cv[:, 0]))
     assert events["xlims"][0][0] < raw_x0
     assert events["xlims"][0][1] > raw_x1
 
-    # 4) Standalone replot_colvar.py syntax, zero leyla imports, new style markers
+    # 4) Standalone replot_colvar.py syntax, zero leyla imports, new style markers + (N = ...) legends
     replot_src = Path(out["replot_script"]).read_text(encoding="utf-8")
     tree = ast.parse(replot_src)
     for node in ast.walk(tree):
@@ -784,4 +804,5 @@ def test_colvar_viz_publication_style_viz_bins_padding_and_replot(
     assert "LogNorm" in replot_src
     assert "contour(" in replot_src
     assert "Frame count (log scale)" in replot_src
+    assert "(N = {len(" in replot_src
 

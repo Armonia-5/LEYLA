@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import pytest
 
@@ -278,7 +279,17 @@ def test_model_selection_mace_0318_table_fallback_and_crashed_seeds(
     ]
     cfg_path, _ = make_v2_config(
         runs=runs,
-        mace_extra={"slurm": {"profile": "gpu_boost", "output": "lammps.out", "error": "lammps.err"}},
+        mace_extra={
+            "slurm": {"profile": "gpu_boost", "output": "lammps.out", "error": "lammps.err"},
+            "common_args": {
+                "train_file": "train.extxyz",
+                "foundation_model": "mace-mpa-0-medium.model",
+                "pt_train_file": "pt.xyz",
+                "enable_cueq": "True",
+                "cueq_conv_fusion": "False",
+                "max_num_epochs": 100,
+            },
+        },
         model_sel_extra={"log_file": "auto"},
     )
     loaded = load_config(cfg_path)
@@ -300,6 +311,16 @@ def test_model_selection_mace_0318_table_fallback_and_crashed_seeds(
     (d2 / "lammps.out").write_text("Starting final phase...\nSegmentation fault\n", encoding="utf-8")
     (d2 / "mace_training.log").write_text(real_mace_table, encoding="utf-8")
     (d2 / "seed_b.model").write_text("winner_from_fallback", encoding="utf-8")
+    (d2 / "seed_b_compiled.model").write_text("winner_compiled", encoding="utf-8")
+
+    # Place foundation model symlink (fallback to regular file if Windows lacks symlink privilege)
+    fm_src = tmp_path / "mace-mpa-0-medium.model"
+    fm_src.write_text("foundation_weights", encoding="utf-8")
+    fm_link = d2 / "mace-mpa-0-medium.model"
+    try:
+        os.symlink(fm_src, fm_link)
+    except OSError:
+        fm_link.write_text("foundation_weights", encoding="utf-8")
 
     # Seed 303: crashed seed with NO valid Error-table in either file
     d3 = train_dir / "run_seed_303"
@@ -321,12 +342,15 @@ def test_model_selection_mace_0318_table_fallback_and_crashed_seeds(
     res = block.run(ctx)
     out = capsys.readouterr().out
 
+    assert "[WARNING] [WARNING]" not in out
     assert "fallback" in out.lower() and "mace_training.log" in out
     assert "303" in out and "404" in out
     assert res.metadata["winner"]["seed"] == 202
     assert res.metadata["winner"]["source_log"] == "mace_training.log"
     assert [s["seed"] for s in res.metadata["skipped_seeds"]] == [303, 404]
     assert (model_dir / "seed_b.model").read_text(encoding="utf-8") == "winner_from_fallback"
+    assert (model_dir / "seed_b_compiled.model").read_text(encoding="utf-8") == "winner_compiled"
+    assert not (model_dir / "mace-mpa-0-medium.model").exists()
     assert not (model_dir / "seed_a.model").exists()
 
     summary = (model_dir / "model_selection_summary.txt").read_text(encoding="utf-8")

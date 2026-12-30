@@ -261,77 +261,121 @@ def write_uncertainty_outputs(
             return stats
 
         max_lbl = (
-            f"{stats['threshold_max']}" if stats["threshold_max"] != float("inf") else "inf"
+            f"{stats['threshold_max']:.4f}" if stats["threshold_max"] != float("inf") else "inf"
         )
 
+        def _disable_offset(ax: Any, axis: str) -> None:
+            tf = getattr(ax, "ticklabel_format", None)
+            if callable(tf):
+                try:
+                    tf(axis=axis, style="plain", useOffset=False)
+                except Exception:
+                    pass
+
         if plotfile:
-            fig, ax = plt.subplots(figsize=(6, 4.5), dpi=150)
-            ax.bar(x_centers, h1, width=bin_width, color="#1f77b4", alpha=0.4, label="All configurations")
+            fig, ax = plt.subplots(figsize=(6.8, 4.8), dpi=300)
+            ax.bar(
+                x_centers,
+                h1,
+                width=bin_width,
+                color="#1f77b4",
+                alpha=0.40,
+                edgecolor="white",
+                linewidth=0.25,
+                label=f"All frames (N = {stats['n_total']:,})",
+            )
             ax.bar(
                 x_centers,
                 h2,
                 width=bin_width,
                 color="#2ca02c",
-                alpha=0.7,
-                label=f"Selected Window [{stats['threshold']:.4f}, {max_lbl}]",
+                alpha=0.72,
+                edgecolor="white",
+                linewidth=0.25,
+                label=f"Selected window (N = {stats['n_selected']:,}, {stats['pct_selected']:.1f}%)",
             )
             ax.axvline(
                 stats["threshold"],
-                color="red",
+                color="#d62728",
                 linestyle="--",
-                linewidth=1.2,
-                alpha=0.8,
-                label="Lower Threshold",
+                linewidth=1.3,
+                alpha=0.88,
+                label=f"Lower threshold ({stats['threshold']:.4f} eV/Å)",
             )
             if stats["threshold_max"] != float("inf"):
                 ax.axvline(
                     stats["threshold_max"],
-                    color="orange",
+                    color="#ff7f0e",
                     linestyle="--",
-                    linewidth=1.2,
-                    alpha=0.8,
-                    label="Upper Threshold",
+                    linewidth=1.3,
+                    alpha=0.88,
+                    label=f"Upper threshold ({max_lbl} eV/Å)",
                 )
-            ax.set_xlabel(r"Uncertainty on forces $\sigma_{max}^{(MACE)}$ [eV/Å]")
-            ax.set_ylabel("Number of configurations")
-            ax.set_title("Uncertainty Distribution (Committee MACE)")
-            ax.legend(frameon=True, loc="upper right")
-            ax.grid(True, linestyle=":", alpha=0.5)
-            plt.tight_layout()
-            plt.savefig(plotfile)
+            h_annot = (
+                f"Mean: {stats['mean']:.4f} eV/Å\n"
+                f"P50 / P95: {stats['p50']:.4f} / {stats['p95']:.4f} eV/Å\n"
+                f"Max: {stats['max']:.4f} eV/Å"
+            )
+            ax.text(
+                0.97,
+                0.55,
+                h_annot,
+                transform=ax.transAxes,
+                ha="right",
+                va="center",
+                fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="#cbd5e0", alpha=0.90),
+            )
+            ax.set_xlabel(r"Force uncertainty $\sigma_{\max}^{(\mathrm{MACE})}$ [eV/Å]", fontsize=10)
+            ax.set_ylabel("Number of configurations", fontsize=10)
+            ax.set_title("Uncertainty Distribution (Committee MACE)", fontsize=11)
+            _disable_offset(ax, "x")
+            ax.legend(frameon=True, fontsize=8, loc="upper right")
+            ax.grid(True, linestyle=":", alpha=0.25)
+            fig.tight_layout()
+            fig.savefig(plotfile, dpi=300, bbox_inches="tight")
             plt.close(fig)
             print(f"INFO      | Plot saved successfully in: {plotfile}")
 
         if cdf_plotfile:
-            fig_cdf, ax_cdf = plt.subplots(figsize=(6.2, 4.5), dpi=150)
+            fig_cdf, ax_cdf = plt.subplots(figsize=(6.8, 4.8), dpi=300)
+            if stats["threshold_max"] != float("inf"):
+                ax_cdf.axvspan(
+                    stats["threshold"],
+                    stats["threshold_max"],
+                    color="#2ca02c",
+                    alpha=0.10,
+                    label=f"Selected window (N = {stats['n_selected']:,})",
+                )
             ax_cdf.plot(
                 stats["sorted_unc"],
                 stats["cdf_percent"],
                 color="#1f77b4",
-                linewidth=1.8,
-                label="Empirical CDF",
+                linewidth=1.9,
+                label=f"Empirical CDF (N = {stats['n_total']:,})",
             )
             ax_cdf.axvline(
                 stats["threshold"],
-                color="red",
+                color="#d62728",
                 linestyle="--",
-                linewidth=1.2,
-                alpha=0.85,
-                label=f"Lower Threshold ({stats['threshold']:.4f})",
+                linewidth=1.3,
+                alpha=0.88,
+                label=f"Lower threshold ({stats['threshold']:.4f} eV/Å)",
             )
             if stats["threshold_max"] != float("inf"):
                 ax_cdf.axvline(
                     stats["threshold_max"],
-                    color="orange",
+                    color="#ff7f0e",
                     linestyle="--",
-                    linewidth=1.2,
-                    alpha=0.85,
-                    label=f"Upper Threshold ({stats['threshold_max']:.4f})",
+                    linewidth=1.3,
+                    alpha=0.88,
+                    label=f"Upper threshold ({max_lbl} eV/Å)",
                 )
             annot = (
-                f"< thresh: {stats['pct_below']:.1f}%\n"
-                f"in window: {stats['pct_selected']:.1f}%\n"
-                f"> thresh_max: {stats['pct_above']:.1f}%"
+                f"< thresh: {stats['n_below']:,} ({stats['pct_below']:.1f}%)\n"
+                f"in window: {stats['n_selected']:,} ({stats['pct_selected']:.1f}%)\n"
+                f"> thresh_max: {stats['n_above']:,} ({stats['pct_above']:.1f}%)\n"
+                f"P50 / P95: {stats['p50']:.4f} / {stats['p95']:.4f} eV/Å"
             )
             ax_cdf.text(
                 0.97,
@@ -340,17 +384,18 @@ def write_uncertainty_outputs(
                 transform=ax_cdf.transAxes,
                 ha="right",
                 va="bottom",
-                fontsize=8.5,
-                bbox=dict(boxstyle="round,pad=0.35", facecolor="white", alpha=0.85),
+                fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="#cbd5e0", alpha=0.90),
             )
-            ax_cdf.set_xlabel(r"Uncertainty on forces $\sigma_{max}^{(MACE)}$ [eV/Å]")
-            ax_cdf.set_ylabel("Configurations <= sigma [%]")
+            ax_cdf.set_xlabel(r"Force uncertainty $\sigma_{\max}^{(\mathrm{MACE})}$ [eV/Å]", fontsize=10)
+            ax_cdf.set_ylabel(r"Configurations $\leq \sigma$ [%]", fontsize=10)
             ax_cdf.set_ylim(0.0, 102.0)
-            ax_cdf.set_title("Cumulative Uncertainty Distribution (CDF)")
-            ax_cdf.legend(frameon=True, loc="upper left")
-            ax_cdf.grid(True, linestyle=":", alpha=0.5)
-            plt.tight_layout()
-            plt.savefig(cdf_plotfile)
+            ax_cdf.set_title("Cumulative Uncertainty Distribution (CDF)", fontsize=11)
+            _disable_offset(ax_cdf, "x")
+            ax_cdf.legend(frameon=True, fontsize=8, loc="upper left")
+            ax_cdf.grid(True, linestyle=":", alpha=0.25)
+            fig_cdf.tight_layout()
+            fig_cdf.savefig(cdf_plotfile, dpi=300, bbox_inches="tight")
             plt.close(fig_cdf)
             print(f"INFO      | CDF plot saved successfully in: {cdf_plotfile}")
 

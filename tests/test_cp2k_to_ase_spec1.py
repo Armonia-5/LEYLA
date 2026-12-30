@@ -242,6 +242,129 @@ def test_outlier_filter_forces_summary_dat_and_edge_cases(tmp_path: Path):
     assert all_bad_file.read_bytes() == before_bytes
 
 
+def test_outlier_filter_plots_relative_mev_and_zero_outliers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    events: dict[str, list] = {"ylabels": [], "xlabels": [], "labels": [], "suptitles": [], "save_kw": []}
+
+    class _RecAx:
+        def axhspan(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def axhline(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def axvline(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def scatter(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def hist(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def set_xlabel(self, lbl, *a, **kw):
+            events["xlabels"].append(lbl)
+
+        def set_ylabel(self, lbl, *a, **kw):
+            events["ylabels"].append(lbl)
+
+        def set_title(self, *a, **kw):
+            pass
+
+        def ticklabel_format(self, *a, **kw):
+            pass
+
+        def legend(self, *a, **kw):
+            pass
+
+        def grid(self, *a, **kw):
+            pass
+
+    class _RecFig:
+        def suptitle(self, txt, *a, **kw):
+            events["suptitles"].append(txt)
+
+        def tight_layout(self):
+            pass
+
+        def savefig(self, path, *a, **kw):
+            events["save_kw"].append(kw)
+            Path(path).write_bytes(b"\x89PNGFAKE")
+
+    def _fake_subplots(*a, **kw):
+        if len(a) >= 2 and a[0] == 1 and a[1] == 2:
+            return _RecFig(), (_RecAx(), _RecAx())
+        return _RecFig(), _RecAx()
+
+    fake_mpl = types.ModuleType("matplotlib")
+    fake_mpl.use = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_plt = types.ModuleType("matplotlib.pyplot")
+    fake_plt.subplots = _fake_subplots  # type: ignore[attr-defined]
+    fake_plt.close = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_mpl.pyplot = fake_plt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
+
+    # Case A: WITH both energy and force outliers around -303.23 eV/atom
+    with_out_file = tmp_path / "with_outliers.extxyz"
+    base_e = -303.2334
+    frames_a = [
+        ([("Si", (0, 0, 0), (0.2, 0.0, 0.0))], base_e + 0.001 * i, "")
+        for i in range(-2, 3)
+    ]
+    frames_a.append(([("Si", (0, 0, 0), (0.2, 0.0, 0.0))], base_e + 0.500, ""))   # energy outlier
+    frames_a.append(([("Si", (0, 0, 0), (20.0, 0.0, 0.0))], base_e, ""))          # force outlier
+    _write_extxyz(with_out_file, frames_a)
+
+    out_dir_a = tmp_path / "out_a"
+    run_outlier_filter(
+        with_out_file,
+        out_dir_a,
+        {"enabled": True, "method": "mad", "k": 3.0, "max_force_threshold": 5.0, "plot": True},
+    )
+    assert (out_dir_a / "outlier_energy_dist.png").is_file()
+    assert (out_dir_a / "outlier_force_dist.png").is_file()
+    assert any("meV/atom" in yl for yl in events["ylabels"])
+    assert any("eV/Å" in xl for xl in events["xlabels"])
+    assert any("-303.23" in st and "meV/atom" in st for st in events["suptitles"])
+    assert any("Kept (N =" in lbl for lbl in events["labels"])
+    assert any("Energy outlier (N =" in lbl for lbl in events["labels"])
+    assert any("Force outlier (N =" in lbl for lbl in events["labels"])
+    assert any("Median (" in lbl for lbl in events["labels"])
+    assert any("P95 (" in lbl for lbl in events["labels"])
+    assert all(kw.get("dpi") == 300 and kw.get("bbox_inches") == "tight" for kw in events["save_kw"])
+    # Raw .dat still stores absolute eV/atom
+    dat_txt = (out_dir_a / "outlier_energy_data.dat").read_text(encoding="utf-8")
+    assert "-303.23" in dat_txt
+
+    # Case B: ZERO outliers
+    events["labels"].clear()
+    no_out_file = tmp_path / "no_outliers.extxyz"
+    _write_extxyz(
+        no_out_file,
+        [([("Si", (0, 0, 0), (0.2, 0.0, 0.0))], base_e + 0.001 * i, "") for i in range(5)],
+    )
+    out_dir_b = tmp_path / "out_b"
+    out_dir_b.mkdir()
+    run_outlier_filter(
+        no_out_file,
+        out_dir_b,
+        {"enabled": True, "method": "mad", "k": 3.0, "max_force_threshold": 5.0, "plot": True},
+    )
+    assert (out_dir_b / "outlier_energy_dist.png").is_file()
+    assert (out_dir_b / "outlier_force_dist.png").is_file()
+    assert any("Kept (N = 5)" in lbl for lbl in events["labels"])
+
+
 def test_npt_stress_virial_renaming_and_nvt_parity(tmp_path: Path):
     # NPT extxyz with stress & virial + free-text comment word containing 'energy' / 'stress'
     npt_file = tmp_path / "npt.extxyz"

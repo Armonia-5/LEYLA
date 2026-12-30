@@ -34,6 +34,7 @@ def evaluate_and_select_model(
     model_dir: Path,
     log_filename: str = "lammps.out",
     summary_filename: str = "model_selection_summary.txt",
+    foundation_model: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any] | None:
     """Evaluate all seed logs, rank by normalized relative RMSE mean, and export winning .model."""
@@ -67,7 +68,7 @@ def evaluate_and_select_model(
                 parsed_metrics = parse_valid_default_metrics(fb_content)
                 source_log_name = FALLBACK_LOG_FILENAME
                 log(
-                    f"[WARNING] Seed {seed}: {primary_reason}; "
+                    f"Seed {seed}: {primary_reason}; "
                     f"metrics loaded via fallback from '{FALLBACK_LOG_FILENAME}'.",
                     "WARNING",
                 )
@@ -76,7 +77,7 @@ def evaluate_and_select_model(
 
         if parsed_metrics is None:
             log(
-                f"[WARNING] Seed {seed}: skipped because no valid 'valid_Default' Error-table "
+                f"Seed {seed}: skipped because no valid 'valid_Default' Error-table "
                 f"was found in '{primary_log}'"
                 + (
                     f" or fallback '{fallback_log}'."
@@ -112,7 +113,7 @@ def evaluate_and_select_model(
     if not results:
         if dry_run:
             log(
-                "[DRY-RUN] [WARNING] No seed training logs with valid 'valid_Default' "
+                "[DRY-RUN] No seed training logs with valid 'valid_Default' "
                 "Error-table present yet; skipping metric calculation.",
                 "WARNING",
             )
@@ -139,17 +140,54 @@ def evaluate_and_select_model(
         log(f"[DRY-RUN] Would copy winning .model from {winner['dir']} to {model_dir}")
         return {"winner": winner, "results": results, "skipped_seeds": skipped_seeds}
 
+    excluded_names: set[str] = set()
+    excluded_targets: set[Path] = set()
+    if foundation_model:
+        fm_raw = str(foundation_model).strip()
+        if fm_raw:
+            fm_path = Path(fm_raw)
+            excluded_names.add(fm_path.name)
+            for candidate in (
+                fm_path if fm_path.is_absolute() else (training_dir.parent / fm_path),
+                training_dir / fm_path.name,
+            ):
+                try:
+                    excluded_targets.add(candidate.resolve())
+                except OSError:
+                    pass
+
     model_copied = False
     for fname in sorted(os.listdir(winner["dir"])):
-        if fname.endswith(".model"):
-            src_model = winner["dir"] / fname
-            dst_model = model_dir / fname
-            stage_file(src_model, dst_model)
-            log(f"Winning model saved in: {dst_model}")
-            model_copied = True
+        if not fname.endswith(".model"):
+            continue
+        src_model = winner["dir"] / fname
+        skip_foundation = False
+        if fname in excluded_names:
+            skip_foundation = True
+        elif src_model.is_symlink():
+            try:
+                link_target = os.readlink(src_model)
+                if Path(link_target).name in excluded_names:
+                    skip_foundation = True
+            except OSError:
+                pass
+        if not skip_foundation and excluded_targets:
+            try:
+                if src_model.resolve() in excluded_targets:
+                    skip_foundation = True
+            except OSError:
+                pass
+        if skip_foundation:
+            log(f"Skipping foundation model when copying to MODEL/: {src_model.name}")
+            continue
+
+        dst_model = model_dir / fname
+        stage_file(src_model, dst_model)
+        log(f"Winning model saved in: {dst_model}")
+        model_copied = True
 
     if not model_copied:
-        log("WARNING: No .model file found in winner folder!", "WARNING")
+        log("No trained .model file found in winner folder!", "WARNING")
 
     summary_lines = [
         "=====================================================",
@@ -244,7 +282,13 @@ class ModelSelectionBlock(BaseBlock):
         training_dir = self._resolve_training_dir(ctx)
         log_filename = self._resolve_log_filename(ctx)
         summary_filename = str(blk_cfg.get("summary_file", "model_selection_summary.txt"))
-        runs = ctx.config.get("blocks", {}).get("mace_training", {}).get("runs", [])
+        mt_cfg = ctx.config.get("blocks", {}).get("mace_training", {})
+        runs = mt_cfg.get("runs", [])
+        foundation_model = (
+            mt_cfg.get("common_args", {}).get("foundation_model")
+            if isinstance(mt_cfg.get("common_args"), dict)
+            else None
+        )
 
         outcome = evaluate_and_select_model(
             runs=runs,
@@ -252,6 +296,7 @@ class ModelSelectionBlock(BaseBlock):
             model_dir=model_dir,
             log_filename=log_filename,
             summary_filename=summary_filename,
+            foundation_model=foundation_model,
             dry_run=ctx.dry_run,
         )
 

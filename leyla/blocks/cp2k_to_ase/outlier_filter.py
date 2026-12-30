@@ -353,78 +353,192 @@ def _write_plots(
 
     indices = np.arange(len(values))
     kept_mask = ~all_outliers
+    force_only_outliers = force_outliers & ~energy_outliers
+    center_ev = float(bounds["center"]) if bounds.get("center") is not None else float(np.median(values))
+    spread_mev = float(bounds["spread"]) * 1000.0 if bounds.get("spread") is not None else 0.0
+    delta_e_mev = (values - center_ev) * 1000.0
+    lower_mev = (float(bounds["lower"]) - center_ev) * 1000.0 if bounds["lower"] is not None else None
+    upper_mev = (float(bounds["upper"]) - center_ev) * 1000.0 if bounds["upper"] is not None else None
+    method_tag = str(bounds.get("effective_method", "mad")).upper()
 
-    # 1. Energy distribution & per-frame series plot
-    fig, (ax_ts, ax_hist) = plt.subplots(1, 2, figsize=(10.5, 4.2), dpi=150)
-    if bounds["lower"] is not None and bounds["upper"] is not None:
+    n_kept = int(np.sum(kept_mask))
+    n_e_out = int(np.sum(energy_outliers))
+    n_f_out = int(np.sum(force_outliers))
+    n_f_only = int(np.sum(force_only_outliers))
+
+    def _disable_offset(ax: Any, axis: str) -> None:
+        tf = getattr(ax, "ticklabel_format", None)
+        if callable(tf):
+            try:
+                tf(axis=axis, style="plain", useOffset=False)
+            except Exception:
+                pass
+
+    # 1. Energy distribution & per-frame series plot (relative ΔE in meV/atom, zero offset clutter)
+    fig, (ax_ts, ax_hist) = plt.subplots(1, 2, figsize=(11.0, 4.6), dpi=300)
+    if lower_mev is not None and upper_mev is not None:
         ax_ts.axhspan(
-            bounds["lower"],
-            bounds["upper"],
+            lower_mev,
+            upper_mev,
             color="#2ca02c",
             alpha=0.14,
             label="Accepted band",
         )
-        ax_ts.axhline(bounds["lower"], color="#2ca02c", linestyle="--", linewidth=1.0)
-        ax_ts.axhline(bounds["upper"], color="#2ca02c", linestyle="--", linewidth=1.0)
-    ax_ts.scatter(indices[kept_mask], values[kept_mask], s=18, color="#1f77b4", label="Kept")
-    if np.any(energy_outliers):
+        ax_ts.axhline(lower_mev, color="#2ca02c", linestyle="--", linewidth=1.0)
+        ax_ts.axhline(upper_mev, color="#2ca02c", linestyle="--", linewidth=1.0)
+    ax_ts.axhline(0.0, color="#4a5568", linestyle="-", linewidth=0.9, alpha=0.7, label="Center (0)")
+    ax_ts.scatter(
+        indices[kept_mask],
+        delta_e_mev[kept_mask],
+        s=18,
+        color="#1f77b4",
+        alpha=0.82,
+        edgecolors="white",
+        linewidths=0.25,
+        label=f"Kept (N = {n_kept:,})",
+    )
+    if n_f_only > 0:
+        ax_ts.scatter(
+            indices[force_only_outliers],
+            delta_e_mev[force_only_outliers],
+            s=30,
+            color="#ff7f0e",
+            marker="^",
+            label=f"Force-only outlier (N = {n_f_only:,})",
+            zorder=4,
+        )
+    if n_e_out > 0:
         ax_ts.scatter(
             indices[energy_outliers],
-            values[energy_outliers],
-            s=32,
+            delta_e_mev[energy_outliers],
+            s=36,
             color="#d62728",
             marker="x",
-            label="Energy outlier",
+            linewidths=1.3,
+            label=f"Energy outlier (N = {n_e_out:,})",
+            zorder=5,
         )
-    ax_ts.set_xlabel("Frame index")
-    ax_ts.set_ylabel(f"{energy_mode} [eV/atom]")
-    ax_ts.set_title("Energy Metric by Frame")
-    ax_ts.legend(frameon=True)
-    ax_ts.grid(True, linestyle=":", alpha=0.5)
+    ax_ts.set_xlabel("Frame index", fontsize=10)
+    ax_ts.set_ylabel(r"$\Delta E$ [meV/atom]", fontsize=10)
+    ax_ts.set_title("Relative Energy Metric by Frame", fontsize=11)
+    _disable_offset(ax_ts, "y")
+    ax_ts.legend(frameon=True, fontsize=8, loc="best")
+    ax_ts.grid(True, linestyle=":", alpha=0.25)
 
-    ax_hist.hist(values[kept_mask], bins=30, color="#1f77b4", alpha=0.65, label="Kept")
-    if np.any(energy_outliers):
-        ax_hist.hist(values[energy_outliers], bins=15, color="#d62728", alpha=0.75, label="Outlier")
-    if bounds["lower"] is not None and bounds["upper"] is not None:
-        ax_hist.axvline(bounds["lower"], color="#2ca02c", linestyle="--", linewidth=1.1)
-        ax_hist.axvline(bounds["upper"], color="#2ca02c", linestyle="--", linewidth=1.1)
-    ax_hist.set_xlabel(f"{energy_mode} [eV/atom]")
-    ax_hist.set_ylabel("Count")
-    ax_hist.set_title(f"Distribution ({bounds['effective_method']})")
-    ax_hist.legend(frameon=True)
-    ax_hist.grid(True, linestyle=":", alpha=0.5)
+    ax_hist.hist(
+        delta_e_mev[kept_mask],
+        bins=30,
+        color="#1f77b4",
+        alpha=0.68,
+        edgecolor="white",
+        linewidth=0.3,
+        label=f"Kept (N = {n_kept:,})",
+    )
+    if n_e_out > 0:
+        ax_hist.hist(
+            delta_e_mev[energy_outliers],
+            bins=15,
+            color="#d62728",
+            alpha=0.78,
+            edgecolor="white",
+            linewidth=0.3,
+            label=f"Energy outlier (N = {n_e_out:,})",
+        )
+    ax_hist.axvline(0.0, color="#4a5568", linestyle="-", linewidth=0.9, alpha=0.7, label="Center (0)")
+    if lower_mev is not None and upper_mev is not None:
+        ax_hist.axvline(lower_mev, color="#2ca02c", linestyle="--", linewidth=1.1, label="Accepted bounds")
+        ax_hist.axvline(upper_mev, color="#2ca02c", linestyle="--", linewidth=1.1)
+    ax_hist.set_xlabel(r"$\Delta E$ [meV/atom]", fontsize=10)
+    ax_hist.set_ylabel("Count", fontsize=10)
+    ax_hist.set_title(f"Distribution ({bounds['effective_method']})", fontsize=11)
+    _disable_offset(ax_hist, "x")
+    ax_hist.legend(frameon=True, fontsize=8, loc="best")
+    ax_hist.grid(True, linestyle=":", alpha=0.25)
 
-    plt.tight_layout()
-    plt.savefig(work_dir / filter_cfg.get("energy_plot", "outlier_energy_dist.png"))
+    fig_suptitle = (
+        f"Center ({energy_mode}): {center_ev:.4f} eV/atom  |  "
+        f"σ_{method_tag} = {spread_mev:.2f} meV/atom  |  Total N = {len(values):,}"
+    )
+    if callable(getattr(fig, "suptitle", None)):
+        fig.suptitle(fig_suptitle, fontsize=10.5, y=1.01)
+    fig.tight_layout()
+    fig.savefig(
+        work_dir / filter_cfg.get("energy_plot", "outlier_energy_dist.png"),
+        dpi=300,
+        bbox_inches="tight",
+    )
     plt.close(fig)
 
     # 2. Force distribution plot (when forces are available)
     if max_forces is not None:
-        fig_f, ax_f = plt.subplots(figsize=(6.2, 4.2), dpi=150)
-        ax_f.hist(max_forces[kept_mask], bins=30, color="#1f77b4", alpha=0.65, label="Kept")
-        if np.any(force_outliers):
+        fig_f, ax_f = plt.subplots(figsize=(6.8, 4.6), dpi=300)
+        f_med = float(np.median(max_forces))
+        f_p95 = float(np.percentile(max_forces, 95.0))
+        ax_f.hist(
+            max_forces[kept_mask],
+            bins=30,
+            color="#1f77b4",
+            alpha=0.68,
+            edgecolor="white",
+            linewidth=0.3,
+            label=f"Kept (N = {n_kept:,})",
+        )
+        if n_f_out > 0:
             ax_f.hist(
                 max_forces[force_outliers],
                 bins=15,
                 color="#d62728",
-                alpha=0.75,
-                label="Force outlier",
+                alpha=0.80,
+                edgecolor="white",
+                linewidth=0.3,
+                label=f"Force outlier (N = {n_f_out:,})",
             )
+        if n_e_out > 0:
+            y_rug = np.zeros(n_e_out, dtype=np.float64)
+            ax_f.scatter(
+                max_forces[energy_outliers],
+                y_rug,
+                s=42,
+                color="#9467bd",
+                marker="|",
+                linewidths=1.8,
+                label=f"Energy outlier (N = {n_e_out:,})",
+                zorder=5,
+            )
+        ax_f.axvline(
+            f_med,
+            color="#2b6cb0",
+            linestyle="--",
+            linewidth=1.2,
+            label=f"Median ({f_med:.2f} eV/Å)",
+        )
+        ax_f.axvline(
+            f_p95,
+            color="#ff7f0e",
+            linestyle=":",
+            linewidth=1.4,
+            label=f"P95 ({f_p95:.2f} eV/Å)",
+        )
         if max_force_threshold is not None:
             ax_f.axvline(
                 max_force_threshold,
                 color="#d62728",
                 linestyle="--",
                 linewidth=1.3,
-                label=f"Threshold ({max_force_threshold:.2f} eV/A)",
+                label=f"Threshold ({max_force_threshold:.2f} eV/Å)",
             )
-        ax_f.set_xlabel(r"$\max_a ||F_a||_2$ [eV/A]")
-        ax_f.set_ylabel("Count")
-        ax_f.set_title("Max Atomic Force Distribution")
-        ax_f.legend(frameon=True)
-        ax_f.grid(True, linestyle=":", alpha=0.5)
-        plt.tight_layout()
-        plt.savefig(work_dir / filter_cfg.get("force_plot", "outlier_force_dist.png"))
+        ax_f.set_xlabel(r"$\max_a \|\mathbf{F}_a\|_2$ [eV/Å]", fontsize=10)
+        ax_f.set_ylabel("Count", fontsize=10)
+        ax_f.set_title(f"Max Atomic Force Distribution (N = {len(max_forces):,})", fontsize=11)
+        _disable_offset(ax_f, "x")
+        ax_f.legend(frameon=True, fontsize=8, loc="best")
+        ax_f.grid(True, linestyle=":", alpha=0.25)
+        fig_f.tight_layout()
+        fig_f.savefig(
+            work_dir / filter_cfg.get("force_plot", "outlier_force_dist.png"),
+            dpi=300,
+            bbox_inches="tight",
+        )
         plt.close(fig_f)
 
 

@@ -360,6 +360,15 @@ def _maybe_import_pyplot() -> Any | None:
         return None
 
 
+def _disable_offset(ax: Any, axis: str = "both") -> None:
+    tf = getattr(ax, "ticklabel_format", None)
+    if callable(tf):
+        try:
+            tf(axis=axis, style="plain", useOffset=False)
+        except Exception:
+            pass
+
+
 def _save_parity_plot(
     plt: Any,
     x_ref: np.ndarray,
@@ -368,18 +377,55 @@ def _save_parity_plot(
     ylabel: str,
     title: str,
     out_path: Path,
+    *,
+    metrics: dict[str, float] | None = None,
+    unit: str = "",
+    disable_offset: bool = False,
 ) -> None:
-    fig, ax = plt.subplots(figsize=(6.5, 6.0), dpi=150)
-    ax.scatter(x_ref, y_pred, s=10, alpha=0.55)
+    fig, ax = plt.subplots(figsize=(6.6, 6.0), dpi=300)
+    n_pts = int(np.asarray(x_ref).size)
+    ax.scatter(
+        x_ref,
+        y_pred,
+        s=12,
+        alpha=0.55,
+        color="#1f77b4",
+        edgecolors="none",
+        label=f"Predictions (N = {n_pts:,})",
+    )
     lo = float(min(np.min(x_ref), np.min(y_pred)))
     hi = float(max(np.max(x_ref), np.max(y_pred)))
-    ax.plot([lo, hi], [lo, hi], "k--", linewidth=1.2)
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    ax.grid(True, linestyle=":", alpha=0.5)
+    pad = 0.03 * (hi - lo) if hi > lo else 0.5
+    ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], "k--", linewidth=1.2, label="Parity (y = x)")
+    ax.set_xlim(lo - pad, hi + pad)
+    ax.set_ylim(lo - pad, hi + pad)
+    if metrics is not None:
+        unit_sfx = f" {unit}" if unit else ""
+        stats_txt = (
+            f"MAE  = {metrics['mae']:.2f}{unit_sfx}\n"
+            f"RMSE = {metrics['rmse']:.2f}{unit_sfx}\n"
+            f"R²   = {metrics['r2']:.4f}\n"
+            f"N    = {n_pts:,}"
+        )
+        ax.text(
+            0.04,
+            0.96,
+            stats_txt,
+            transform=ax.transAxes,
+            ha="left",
+            va="top",
+            fontsize=8.5,
+            bbox=dict(boxstyle="round,pad=0.38", facecolor="white", edgecolor="#cbd5e0", alpha=0.90),
+        )
+    if disable_offset:
+        _disable_offset(ax, "both")
+    ax.set_xlabel(xlabel, fontsize=10)
+    ax.set_ylabel(ylabel, fontsize=10)
+    ax.set_title(title, fontsize=11)
+    ax.legend(frameon=True, fontsize=8, loc="lower right")
+    ax.grid(True, linestyle=":", alpha=0.25)
     fig.tight_layout()
-    fig.savefig(out_path)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -389,16 +435,32 @@ def _save_hist_plot(
     xlabel: str,
     title: str,
     out_path: Path,
+    *,
+    unit: str = "meV/Å",
 ) -> None:
-    fig, ax = plt.subplots(figsize=(7.0, 5.0), dpi=150)
-    bins = min(60, max(10, int(np.sqrt(abs_err_mev.size))))
-    ax.hist(abs_err_mev, bins=bins, alpha=0.8, edgecolor="black", linewidth=0.4)
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("Count")
-    ax.set_title(title)
-    ax.grid(True, linestyle=":", alpha=0.5)
+    fig, ax = plt.subplots(figsize=(7.0, 4.8), dpi=300)
+    n_pts = int(abs_err_mev.size)
+    bins = min(60, max(10, int(np.sqrt(n_pts))))
+    med = float(np.median(abs_err_mev))
+    p95 = float(np.percentile(abs_err_mev, 95.0))
+    ax.hist(
+        abs_err_mev,
+        bins=bins,
+        color="#1f77b4",
+        alpha=0.75,
+        edgecolor="white",
+        linewidth=0.3,
+        label=f"Errors (N = {n_pts:,})",
+    )
+    ax.axvline(med, color="#2b6cb0", linestyle="--", linewidth=1.2, label=f"Median ({med:.2f} {unit})")
+    ax.axvline(p95, color="#ff7f0e", linestyle=":", linewidth=1.4, label=f"P95 ({p95:.2f} {unit})")
+    ax.set_xlabel(xlabel, fontsize=10)
+    ax.set_ylabel("Count", fontsize=10)
+    ax.set_title(title, fontsize=11)
+    ax.legend(frameon=True, fontsize=8, loc="best")
+    ax.grid(True, linestyle=":", alpha=0.25)
     fig.tight_layout()
-    fig.savefig(out_path)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -603,45 +665,70 @@ def evaluate_model_predictions(
             plt,
             f_ref_arr,
             f_pred_arr,
-            "Reference Force (eV/A)",
-            "Predicted Force (eV/A)",
-            f"{label} — Forces Parity (MAE={force_metrics_mev['mae']:.2f} meV/A)",
+            "Reference Force [eV/Å]",
+            "Predicted Force [eV/Å]",
+            f"{label} — Forces Parity",
             out_dir / "forces_parity.png",
+            metrics=force_metrics_mev,
+            unit="meV/Å",
         )
         _save_hist_plot(
             plt,
             f_abs_all * 1000.0,
-            "|F_pred - F_ref| (meV/A)",
+            r"$|F_{\mathrm{pred}} - F_{\mathrm{ref}}|$ [meV/Å]",
             f"{label} — Force Error Distribution",
             out_dir / "forces_error_hist.png",
+            unit="meV/Å",
         )
         if energy_metrics_mev is not None and e_ref_arr.size > 0:
             _save_parity_plot(
                 plt,
                 e_ref_arr,
                 e_pred_aligned_arr,
-                "Reference Energy (eV/atom)",
-                "Predicted Energy (eV/atom)",
-                f"{label} — Energy Parity (MAE={energy_metrics_mev['mae']:.2f} meV/atom)",
+                "Reference Energy [eV/atom]",
+                "Predicted Energy [eV/atom]",
+                f"{label} — Energy Parity",
                 out_dir / "energy_parity.png",
+                metrics=energy_metrics_mev,
+                unit="meV/atom",
+                disable_offset=True,
             )
         if qbc_stats is not None:
-            fig, ax = plt.subplots(figsize=(6.5, 5.5), dpi=150)
+            fig, ax = plt.subplots(figsize=(6.6, 5.4), dpi=300)
             unc_arr = np.asarray([rec["uncertainty"] for rec in frame_records], dtype=np.float64)
             fmae_mev = np.asarray(
                 [rec["force_mae"] * 1000.0 for rec in frame_records], dtype=np.float64
             )
-            ax.scatter(unc_arr, fmae_mev, s=18, alpha=0.75)
-            ax.set_xlabel("QBC Uncertainty (eV/A)")
-            ax.set_ylabel("Per-Frame Force MAE (meV/A)")
-            ax.set_title(
-                f"{label} — QBC Calibration (r={qbc_stats['pearson_mae']:.3f}, "
-                f"rho={qbc_stats['spearman_mae']:.3f})"
+            ax.scatter(
+                unc_arr,
+                fmae_mev,
+                s=22,
+                alpha=0.78,
+                color="#1f77b4",
+                edgecolors="white",
+                linewidths=0.3,
+                label=f"Frames (N = {len(frame_records):,})",
             )
-            ax.grid(True, linestyle=":", alpha=0.5)
+            ax.text(
+                0.04,
+                0.96,
+                f"Pearson r  = {qbc_stats['pearson_mae']:.3f}\n"
+                f"Spearman ρ = {qbc_stats['spearman_mae']:.3f}\n"
+                f"N          = {len(frame_records):,}",
+                transform=ax.transAxes,
+                ha="left",
+                va="top",
+                fontsize=8.5,
+                bbox=dict(boxstyle="round,pad=0.38", facecolor="white", edgecolor="#cbd5e0", alpha=0.90),
+            )
+            ax.set_xlabel(r"QBC Uncertainty $\sigma$ [eV/Å]", fontsize=10)
+            ax.set_ylabel("Per-Frame Force MAE [meV/Å]", fontsize=10)
+            ax.set_title(f"{label} — QBC Calibration", fontsize=11)
+            ax.legend(frameon=True, fontsize=8, loc="lower right")
+            ax.grid(True, linestyle=":", alpha=0.25)
             fig.tight_layout()
             qbc_plot_path = out_dir / qbc_plot
-            fig.savefig(qbc_plot_path)
+            fig.savefig(qbc_plot_path, dpi=300, bbox_inches="tight")
             plt.close(fig)
 
     return {
@@ -750,65 +837,84 @@ def run_mae_analysis(
     plt = _maybe_import_pyplot() if plot else None
     combined_plots: list[str] = []
     if plt is not None and results:
-        fig, ax = plt.subplots(figsize=(6.5, 6.0), dpi=150)
+        fig, ax = plt.subplots(figsize=(6.8, 6.0), dpi=300)
         lo_all, hi_all = float("inf"), float("-inf")
         for res in results:
             fr, fp = res["_f_ref"], res["_f_pred"]
-            ax.scatter(fr, fp, s=8, alpha=0.45, label=f"{res['label']} (MAE={res['force_metrics_meV_A']['mae']:.2f} meV/A)")
+            fm = res["force_metrics_meV_A"]
+            ax.scatter(
+                fr,
+                fp,
+                s=10,
+                alpha=0.48,
+                label=f"{res['label']} (N = {fr.size:,}, MAE = {fm['mae']:.2f} meV/Å, R² = {fm['r2']:.4f})",
+            )
             lo_all = min(lo_all, float(np.min(fr)), float(np.min(fp)))
             hi_all = max(hi_all, float(np.max(fr)), float(np.max(fp)))
-        ax.plot([lo_all, hi_all], [lo_all, hi_all], "k--", linewidth=1.2)
-        ax.set_xlabel("Reference Force (eV/A)")
-        ax.set_ylabel("Predicted Force (eV/A)")
-        ax.set_title("Combined Forces Parity")
-        ax.legend(fontsize=8)
-        ax.grid(True, linestyle=":", alpha=0.5)
+        pad_f = 0.03 * (hi_all - lo_all) if hi_all > lo_all else 0.5
+        ax.plot([lo_all - pad_f, hi_all + pad_f], [lo_all - pad_f, hi_all + pad_f], "k--", linewidth=1.2, label="Parity (y = x)")
+        ax.set_xlabel("Reference Force [eV/Å]", fontsize=10)
+        ax.set_ylabel("Predicted Force [eV/Å]", fontsize=10)
+        ax.set_title("Combined Forces Parity", fontsize=11)
+        ax.legend(frameon=True, fontsize=8, loc="best")
+        ax.grid(True, linestyle=":", alpha=0.25)
         fig.tight_layout()
         p_fp = out_dir / "combined_forces_parity.png"
-        fig.savefig(p_fp)
+        fig.savefig(p_fp, dpi=300, bbox_inches="tight")
         plt.close(fig)
         combined_plots.append(str(p_fp))
 
-        fig, ax = plt.subplots(figsize=(7.0, 5.0), dpi=150)
+        fig, ax = plt.subplots(figsize=(7.0, 4.8), dpi=300)
         for res in results:
             err_mev = np.abs(res["_f_pred"] - res["_f_ref"]) * 1000.0
             bins = min(60, max(10, int(np.sqrt(err_mev.size))))
-            ax.hist(err_mev, bins=bins, alpha=0.45, label=res["label"], density=True)
-        ax.set_xlabel("|F_pred - F_ref| (meV/A)")
-        ax.set_ylabel("Density")
-        ax.set_title("Combined Force Error Distribution")
-        ax.legend(fontsize=8)
-        ax.grid(True, linestyle=":", alpha=0.5)
+            ax.hist(
+                err_mev,
+                bins=bins,
+                alpha=0.50,
+                density=True,
+                edgecolor="white",
+                linewidth=0.25,
+                label=f"{res['label']} (N = {err_mev.size:,})",
+            )
+        ax.set_xlabel(r"$|F_{\mathrm{pred}} - F_{\mathrm{ref}}|$ [meV/Å]", fontsize=10)
+        ax.set_ylabel("Density", fontsize=10)
+        ax.set_title("Combined Force Error Distribution", fontsize=11)
+        ax.legend(frameon=True, fontsize=8, loc="best")
+        ax.grid(True, linestyle=":", alpha=0.25)
         fig.tight_layout()
         p_hist = out_dir / "combined_forces_error_hist.png"
-        fig.savefig(p_hist)
+        fig.savefig(p_hist, dpi=300, bbox_inches="tight")
         plt.close(fig)
         combined_plots.append(str(p_hist))
 
         e_results = [r for r in results if r["eval_energy"] and r["_e_ref"].size > 0]
         if e_results:
-            fig, ax = plt.subplots(figsize=(6.5, 6.0), dpi=150)
+            fig, ax = plt.subplots(figsize=(6.8, 6.0), dpi=300)
             elo, ehi = float("inf"), float("-inf")
             for res in e_results:
                 er, ep = res["_e_ref"], res["_e_pred"]
+                em = res["energy_metrics_meV_atom"]
                 ax.scatter(
                     er,
                     ep,
-                    s=14,
-                    alpha=0.55,
-                    label=f"{res['label']} (MAE={res['energy_metrics_meV_atom']['mae']:.2f} meV/at)",
+                    s=16,
+                    alpha=0.58,
+                    label=f"{res['label']} (N = {er.size:,}, MAE = {em['mae']:.2f} meV/atom, R² = {em['r2']:.4f})",
                 )
                 elo = min(elo, float(np.min(er)), float(np.min(ep)))
                 ehi = max(ehi, float(np.max(er)), float(np.max(ep)))
-            ax.plot([elo, ehi], [elo, ehi], "k--", linewidth=1.2)
-            ax.set_xlabel("Reference Energy (eV/atom)")
-            ax.set_ylabel("Predicted Energy (eV/atom)")
-            ax.set_title("Combined Energy Parity")
-            ax.legend(fontsize=8)
-            ax.grid(True, linestyle=":", alpha=0.5)
+            pad_e = 0.03 * (ehi - elo) if ehi > elo else 0.5
+            ax.plot([elo - pad_e, ehi + pad_e], [elo - pad_e, ehi + pad_e], "k--", linewidth=1.2, label="Parity (y = x)")
+            _disable_offset(ax, "both")
+            ax.set_xlabel("Reference Energy [eV/atom]", fontsize=10)
+            ax.set_ylabel("Predicted Energy [eV/atom]", fontsize=10)
+            ax.set_title("Combined Energy Parity", fontsize=11)
+            ax.legend(frameon=True, fontsize=8, loc="best")
+            ax.grid(True, linestyle=":", alpha=0.25)
             fig.tight_layout()
             p_ep = out_dir / "combined_energy_parity.png"
-            fig.savefig(p_ep)
+            fig.savefig(p_ep, dpi=300, bbox_inches="tight")
             plt.close(fig)
             combined_plots.append(str(p_ep))
 

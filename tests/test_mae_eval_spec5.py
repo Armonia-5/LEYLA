@@ -163,7 +163,29 @@ def test_metrics_units_mean_shift_and_eval_energy_false(tmp_path: Path) -> None:
 def test_multi_model_individual_and_combined_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    recorded_texts: list[str] = []
+    recorded_labels: list[str] = []
+
     class _FakeAx:
+        def text(self, _x, _y, txt, *a, **kw):
+            recorded_texts.append(txt)
+
+        def scatter(self, *a, **kw):
+            if "label" in kw:
+                recorded_labels.append(kw["label"])
+
+        def plot(self, *a, **kw):
+            if "label" in kw:
+                recorded_labels.append(kw["label"])
+
+        def hist(self, *a, **kw):
+            if "label" in kw:
+                recorded_labels.append(kw["label"])
+
+        def axvline(self, *a, **kw):
+            if "label" in kw:
+                recorded_labels.append(kw["label"])
+
         def __getattr__(self, _name: str):
             return lambda *a, **kw: None
 
@@ -171,7 +193,7 @@ def test_multi_model_individual_and_combined_outputs(
         def tight_layout(self) -> None:
             pass
 
-        def savefig(self, path: str | Path) -> None:
+        def savefig(self, path: str | Path, *a, **kw) -> None:
             Path(path).write_bytes(b"PNG")
 
     class _FakePlt:
@@ -233,6 +255,9 @@ def test_multi_model_individual_and_combined_outputs(
     assert (out_dir / "combined_forces_parity.png").exists()
     assert (out_dir / "combined_forces_error_hist.png").exists()
     assert (out_dir / "combined_energy_parity.png").exists()
+    assert any("MAE" in t and "RMSE" in t and "R²" in t for t in recorded_texts)
+    assert any("Predictions (N =" in lbl for lbl in recorded_labels)
+    assert any("Errors (N =" in lbl for lbl in recorded_labels)
 
 
 def test_worst_structures_and_per_frame_errors(tmp_path: Path) -> None:

@@ -374,7 +374,7 @@ def _render_figure_pair(
     title: str,
     out_path: Path,
     colorful_bg: bool = False,
-    scalar_overlay: tuple[np.ndarray, np.ndarray, str, str] | None = None,
+    scalar_overlay: tuple[Any, ...] | None = None,
     categorical_overlays: Sequence[tuple[np.ndarray, str, str, str, float]] = (),
 ) -> None:
     fig, ax = plt.subplots(figsize=(7.2, 5.6), dpi=180)
@@ -390,29 +390,63 @@ def _render_figure_pair(
         cmap_name="viridis" if colorful_bg else "Greys",
     )
 
+    has_scalar_legend = False
     if len(pair) == 1:
         dim = pair[0]
         ax.set_xlabel(cv_labels[dim])
         ax.set_ylabel("Density")
         if scalar_overlay is not None:
-            pts, vals, cbar_lbl, cmap = scalar_overlay
+            pts, vals, cbar_lbl, cmap = scalar_overlay[:4]
+            sc_lbl = scalar_overlay[4] if len(scalar_overlay) >= 5 else None
             if len(pts) > 0:
                 y_zeros = np.full(len(pts), 0.02, dtype=np.float64)
-                sc = ax.scatter(pts[:, dim], y_zeros, c=vals, cmap=cmap, s=28, edgecolors="black", linewidths=0.3, zorder=4)
+                sc_kwargs: dict[str, Any] = {
+                    "c": vals,
+                    "cmap": cmap,
+                    "s": 28,
+                    "edgecolors": "black",
+                    "linewidths": 0.3,
+                    "zorder": 4,
+                }
+                if sc_lbl:
+                    sc_kwargs["label"] = f"{sc_lbl} (N = {len(pts):,})"
+                    has_scalar_legend = True
+                sc = ax.scatter(pts[:, dim], y_zeros, **sc_kwargs)
                 cbar = fig.colorbar(sc, ax=ax)
                 cbar.set_label(cbar_lbl)
         for idx_cat, (pts, label, color, marker, size) in enumerate(categorical_overlays):
             if len(pts) > 0:
                 y_lvl = np.full(len(pts), 0.04 * (idx_cat + 1), dtype=np.float64)
-                ax.scatter(pts[:, dim], y_lvl, c=color, marker=marker, s=size, label=label, alpha=0.88, zorder=4 + idx_cat)
+                ax.scatter(
+                    pts[:, dim],
+                    y_lvl,
+                    c=color,
+                    marker=marker,
+                    s=size,
+                    label=f"{label} (N = {len(pts):,})",
+                    alpha=0.88,
+                    zorder=4 + idx_cat,
+                )
     else:
         i, j = pair
         ax.set_xlabel(cv_labels[i])
         ax.set_ylabel(cv_labels[j])
         if scalar_overlay is not None:
-            pts, vals, cbar_lbl, cmap = scalar_overlay
+            pts, vals, cbar_lbl, cmap = scalar_overlay[:4]
+            sc_lbl = scalar_overlay[4] if len(scalar_overlay) >= 5 else None
             if len(pts) > 0:
-                sc = ax.scatter(pts[:, i], pts[:, j], c=vals, cmap=cmap, s=26, edgecolors="black", linewidths=0.25, zorder=4)
+                sc_kwargs = {
+                    "c": vals,
+                    "cmap": cmap,
+                    "s": 26,
+                    "edgecolors": "black",
+                    "linewidths": 0.25,
+                    "zorder": 4,
+                }
+                if sc_lbl:
+                    sc_kwargs["label"] = f"{sc_lbl} (N = {len(pts):,})"
+                    has_scalar_legend = True
+                sc = ax.scatter(pts[:, i], pts[:, j], **sc_kwargs)
                 cbar = fig.colorbar(sc, ax=ax)
                 cbar.set_label(cbar_lbl)
         for idx_cat, (pts, label, color, marker, size) in enumerate(categorical_overlays):
@@ -425,13 +459,13 @@ def _render_figure_pair(
                     s=size,
                     edgecolors="black",
                     linewidths=0.25,
-                    label=label,
+                    label=f"{label} (N = {len(pts):,})",
                     alpha=0.9,
                     zorder=4 + idx_cat,
                 )
 
     ax.set_title(title)
-    if len(pair) == 1 or categorical_overlays:
+    if len(pair) == 1 or categorical_overlays or has_scalar_legend:
         ax.legend(frameon=True, loc="best")
     ax.grid(True, linestyle=":", alpha=0.4)
     fig.tight_layout()
@@ -647,12 +681,14 @@ def main() -> None:
             fig, ax = plt.subplots(figsize=FIGSIZE, dpi=args.dpi)
             _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             vals = qbc_arr[:, 1 + n_dims]
+            qbc_lbl = f"QBC frames (N = {{len(vals):,}})"
             if len(pair) == 2:
-                sc = ax.scatter(qbc_arr[:, 1 + pair[0]], qbc_arr[:, 1 + pair[1]], c=vals, cmap=args.cmap, s=26)
+                sc = ax.scatter(qbc_arr[:, 1 + pair[0]], qbc_arr[:, 1 + pair[1]], c=vals, cmap=args.cmap, s=26, label=qbc_lbl)
                 fig.colorbar(sc, ax=ax).set_label("Uncertainty sigma")
             else:
-                sc = ax.scatter(qbc_arr[:, 1 + pair[0]], np.full(len(vals), 0.02), c=vals, cmap=args.cmap, s=26)
+                sc = ax.scatter(qbc_arr[:, 1 + pair[0]], np.full(len(vals), 0.02), c=vals, cmap=args.cmap, s=26, label=qbc_lbl)
                 fig.colorbar(sc, ax=ax).set_label("Uncertainty sigma")
+            ax.legend(frameon=True, loc="best")
             ax.set_title("QBC Uncertainty over CV Space")
             ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
@@ -668,7 +704,14 @@ def main() -> None:
                 (skip_arr, "Skipped / Outlier", "#d62728", "x"),
             ):
                 if arr is not None and len(pair) == 2:
-                    ax.scatter(arr[:, 1 + pair[0]], arr[:, 1 + pair[1]], c=col, marker=mrk, s=28, label=lbl)
+                    ax.scatter(
+                        arr[:, 1 + pair[0]],
+                        arr[:, 1 + pair[1]],
+                        c=col,
+                        marker=mrk,
+                        s=28,
+                        label=f"{{lbl}} (N = {{len(arr):,}})",
+                    )
             ax.legend(frameon=True, loc="best")
             ax.set_title("Active-Learning Selection Pipeline")
             ax.grid(True, linestyle=":", alpha=0.4)
@@ -681,8 +724,16 @@ def main() -> None:
             _plot_bg(fig, ax, bg_cv, pair, viz_bins, bounds, args.overlay_bg_cmap, colorful=False)
             vals = mae_arr[:, 1 + n_dims]
             if len(pair) == 2:
-                sc = ax.scatter(mae_arr[:, 1 + pair[0]], mae_arr[:, 1 + pair[1]], c=vals, cmap=args.cmap, s=30)
+                sc = ax.scatter(
+                    mae_arr[:, 1 + pair[0]],
+                    mae_arr[:, 1 + pair[1]],
+                    c=vals,
+                    cmap=args.cmap,
+                    s=30,
+                    label=f"MAE frames (N = {{len(vals):,}})",
+                )
                 fig.colorbar(sc, ax=ax).set_label("Force MAE [meV/A]")
+                ax.legend(frameon=True, loc="best")
             ax.set_title("DFT Force MAE over CV Space")
             ax.grid(True, linestyle=":", alpha=0.4)
             fig.tight_layout()
@@ -697,7 +748,14 @@ def main() -> None:
                 (new_arr, "New dataset", "#ff7f0e", "o"),
             ):
                 if arr is not None and len(pair) == 2:
-                    ax.scatter(arr[:, 1 + pair[0]], arr[:, 1 + pair[1]], c=col, marker=mrk, s=28, label=lbl)
+                    ax.scatter(
+                        arr[:, 1 + pair[0]],
+                        arr[:, 1 + pair[1]],
+                        c=col,
+                        marker=mrk,
+                        s=28,
+                        label=f"{{lbl}} (N = {{len(arr):,}})",
+                    )
             ax.legend(frameon=True, loc="best")
             ax.set_title("Dataset Coverage: Old vs New")
             ax.grid(True, linestyle=":", alpha=0.4)
@@ -799,6 +857,7 @@ def generate_colvar_outputs(
                         qbc_layer["values"],
                         "Uncertainty sigma [eV/A]",
                         "plasma",
+                        "QBC frames",
                     ),
                 )
                 plot_files.append(to_posix_path(p2))
@@ -843,6 +902,7 @@ def generate_colvar_outputs(
                         mae_layer["values"],
                         "Force MAE [meV/A]",
                         "inferno",
+                        "MAE frames",
                     ),
                 )
                 plot_files.append(to_posix_path(p4))

@@ -182,6 +182,90 @@ def test_analysis_cdf_percentiles_summary_and_v1_dat_formats(tmp_path: Path):
     assert "Percentiles (P50/P90)" in summary_txt
 
 
+def test_mace_uncertainty_plots_with_counts_and_300dpi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    events: dict[str, list] = {"labels": [], "save_kw": [], "texts": []}
+
+    class _RecAx:
+        transAxes = object()
+
+        def bar(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def plot(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def axvline(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def axvspan(self, *a, **kw):
+            if "label" in kw:
+                events["labels"].append(kw["label"])
+
+        def text(self, _x, _y, txt, *a, **kw):
+            events["texts"].append(txt)
+
+        def ticklabel_format(self, *a, **kw):
+            pass
+
+        def set_xlabel(self, *a, **kw):
+            pass
+
+        def set_ylabel(self, *a, **kw):
+            pass
+
+        def set_ylim(self, *a, **kw):
+            pass
+
+        def set_title(self, *a, **kw):
+            pass
+
+        def legend(self, *a, **kw):
+            pass
+
+        def grid(self, *a, **kw):
+            pass
+
+    class _RecFig:
+        def tight_layout(self):
+            pass
+
+        def savefig(self, path, *a, **kw):
+            events["save_kw"].append(kw)
+            Path(path).write_bytes(b"\x89PNGFAKE")
+
+    fake_mpl = types.ModuleType("matplotlib")
+    fake_mpl.use = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_plt = types.ModuleType("matplotlib.pyplot")
+    fake_plt.subplots = lambda *a, **kw: (_RecFig(), _RecAx())  # type: ignore[attr-defined]
+    fake_plt.close = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_mpl.pyplot = fake_plt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
+
+    hist_png = tmp_path / "hist.png"
+    cdf_png = tmp_path / "cdf.png"
+    write_uncertainty_outputs(
+        uncertainties=np.array([0.01, 0.03, 0.06, 0.12, 0.18, 0.30]),
+        threshold=0.05,
+        threshold_max=0.20,
+        plotfile=hist_png,
+        cdf_plotfile=cdf_png,
+    )
+    assert hist_png.is_file() and cdf_png.is_file()
+    assert any("All frames (N = 6)" in lbl for lbl in events["labels"])
+    assert any("Selected window (N = 3" in lbl for lbl in events["labels"])
+    assert any("Empirical CDF (N = 6)" in lbl for lbl in events["labels"])
+    assert all(kw.get("dpi") == 300 and kw.get("bbox_inches") == "tight" for kw in events["save_kw"])
+
+
 def test_cueq_and_default_dtype_config_and_calculator_fallback(tmp_path: Path, make_v2_config):
     # 1. V1 legacy YAML gets conservative enable_cueq=False fallback
     v1_path = (
